@@ -480,12 +480,18 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
                         "eta": p["eta"], "closes_at": terms["closes_at"],
                         "minutes_until_close": terms["minutes_until_close"],
                         "delivery_thresholds": terms["delivery_thresholds"],
-                        "matching_items": n_hits, "items": hits})
+                        "matching_items": n_hits, "your_delivery_history": _hist_hint(p["name"], p.get("eta")),
+                        "items": hits})
     now = datetime.now().astimezone()
     return {"now": now.strftime("%Y-%m-%d %H:%M %Z"), "query": query, "pattern": inc.pattern,
             "max_eta": max_eta, "places_checked": len(pool), "results": results, "skipped": skipped or None,
             "note": ("weight is as written by the restaurant (shashlik is often raw weight); "
                      "service fee ≈8% (99–849 ₸) is added on top — the exact total is in the cart")}
+
+
+def _hist_hint(name, eta):
+    from . import history
+    return history.hint(name, eta_range(eta)[1] if isinstance(eta, str) else eta)
 
 
 def catalog_smart(lat, lon) -> list[dict]:
@@ -503,7 +509,9 @@ def nearby(lat, lon, max_eta: int) -> dict:
                 key=lambda p: (p["eta_max"], -_rating_float(p["rating"])))
     return {"now": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
             "in_catalog": len(places), "open": sum(p["open"] for p in places),
-            "restaurants": [{k: p[k] for k in ("name", "rating", "eta", "place_slug", "brand_slug")} for p in ok]}
+            "restaurants": [{**{k: p[k] for k in ("name", "rating", "eta", "place_slug", "brand_slug")},
+                             **({"your_delivery_history": h} if (h := _hist_hint(p["name"], p["eta_max"])) else {})}
+                            for p in ok]}
 
 
 def menu(place_slug, lat, lon, grep=None, category=None) -> dict:
@@ -700,6 +708,7 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
         q = quote(p["brand_slug"], p["place_slug"], goods, lat, lon)
         used_groups[g] = used_groups.get(g, 0) + 1
         ideas.append({"place": p["name"], "place_slug": p["place_slug"], "rating": p["rating"], "eta": p["eta"],
+                      "your_delivery_history": _hist_hint(p["name"], p["eta_max"]),
                       "main": item_view(c, main), "group": g,
                       "side": item_view(side[0], side[1]) if side else None, "price": q})
     return {"now": now.strftime("%Y-%m-%d %H:%M %Z"), "style": style or "any",
