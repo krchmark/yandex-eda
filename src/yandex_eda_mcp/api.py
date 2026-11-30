@@ -312,6 +312,27 @@ def item_view(cat: str, it: dict, full: bool = False) -> dict:
     return d
 
 
+def _minutes_until(iso: str | None) -> int | None:
+    if not iso:
+        return None
+    try:
+        return int((datetime.fromisoformat(iso) - datetime.now().astimezone()).total_seconds() // 60)
+    except ValueError:
+        return None
+
+
+def _closes_label(iso: str | None) -> str | None:
+    """'01:30', or '00:00 (02.12)' when it is not today — '00:00' alone reads as 'already closed'."""
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return iso
+    today = datetime.now().astimezone().date()
+    return dt.strftime("%H:%M") if dt.date() == today else dt.strftime("%H:%M (%d.%m)")
+
+
 def place_terms(brand_slug, lat, lon) -> dict:
     fp = place_raw(brand_slug, lat, lon)["payload"]["foundPlace"]
     pl, loc = fp["place"], fp.get("locationParams") or {}
@@ -325,7 +346,8 @@ def place_terms(brand_slug, lat, lon) -> dict:
     closes = loc.get("availableTo")
     return {"name": pl.get("name"), "rating": pl.get("rating"), "rating_count": pl.get("ratingCount"),
             "open_now": loc.get("availableNow"),
-            "closes_at": closes[11:16] if closes else None, "closes_at_iso": closes,
+            "closes_at": _closes_label(closes), "closes_at_iso": closes,
+            "minutes_until_close": _minutes_until(closes),
             "eta_min": f"{eta.get('min')}–{eta.get('max')}" if eta else None,
             "delivery_thresholds": thresholds,
             "small_order_fee": pl.get("small_order_fee") or None,
@@ -362,7 +384,8 @@ def quote(brand_slug: str, place_slug: str, goods: float, lat, lon) -> dict:
                       "why": "порог дешёвой доставки"})
     total = goods + (delivery or 0) + small + service
     return {"goods": goods, "delivery": delivery, "small_order_fee": small, "service_fee_est": service,
-            "total_est": round(total), "closes_at": t["closes_at"], "open_now": t["open_now"],
+            "total_est": round(total), "closes_at": t["closes_at"],
+            "minutes_until_close": t["minutes_until_close"], "open_now": t["open_now"],
             "top_up_hints": [h for h in hints if h["add_at_least"] < h["saves"] * 3] or None,
             "note": None if t["delivery_thresholds"] else "пороги доставки пусты (бывает ночью) — точно покажет корзина"}
 
@@ -438,6 +461,7 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
         results.append({"place": p["name"], "place_slug": p["place_slug"], "brand_slug": p["brand_slug"],
                         "rating": terms["rating"] or p["rating"], "rating_count": terms["rating_count"],
                         "eta": p["eta"], "closes_at": terms["closes_at"],
+                        "minutes_until_close": terms["minutes_until_close"],
                         "delivery_thresholds": terms["delivery_thresholds"],
                         "matching_items": n_hits, "items": hits})
     now = datetime.now().astimezone()
@@ -586,14 +610,28 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
               and p["eta_max"] and p["eta_max"] <= max_eta and _rating_float(p["rating"]) >= 4.5]
     places.sort(key=lambda p: -_rating_float(p["rating"]))
     ideas, used_groups = [], {}
-    for p in places[:max(count * 2, 12)]:
+    from .rules import is_fastfood
+    now = datetime.now().astimezone()
+    skipped = []
+    for p in places[:max(count * 3, 15)]:
         if len(ideas) >= count:
             break
+        # the catalog's "open" flag lags; trust closing time from the place card
+        t = place_terms(p["brand_slug"], lat, lon)
+        if t["open_now"] is False or _closes_within(t["closes_at_iso"], now, minutes=25):
+            skipped.append(f"{p['name']}: закрывается {t['closes_at'] or '?'}")
+            continue
         try:
             items = [(c, it) for c, it in menu_items(p["place_slug"], lat, lon)
                      if it.get("available") is not False and num(it.get("price")) > 0]
         except EdaError:
             continue
+        if style == "no_fastfood":
+            mains_all = [it for _, it in items if is_main(it.get("name", ""))]
+            ff = sum(is_fastfood(it.get("name", "")) for it in mains_all)
+            if mains_all and ff / len(mains_all) > 0.3:
+                skipped.append(f"{p['name']}: фастфуд-место ({ff}/{len(mains_all)} основных блюд)")
+                continue
         mains = []
         for c, it in items:
             n = it.get("name", "")
@@ -621,8 +659,18 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
         ideas.append({"place": p["name"], "place_slug": p["place_slug"], "rating": p["rating"], "eta": p["eta"],
                       "main": item_view(c, main), "group": g,
                       "side": item_view(side[0], side[1]) if side else None, "price": q})
-    return {"now": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"), "style": style or "any",
-            "ideas": ideas}
+    return {"now": now.strftime("%Y-%m-%d %H:%M %Z"), "style": style or "any",
+            "ideas": ideas, "skipped": skipped or None}
+
+
+def _closes_within(closes_iso: str | None, now: datetime, minutes: int) -> bool:
+    if not closes_iso:
+        return False
+    try:
+        closes = datetime.fromisoformat(closes_iso)
+    except ValueError:
+        return False
+    return (closes - now).total_seconds() < minutes * 60
 
 
 # ---------------- order details ----------------
