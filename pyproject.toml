@@ -1,6 +1,6 @@
 [project]
 name = "yandex-eda-mcp"
-version = "0.1.4"
+version = "0.1.5"
 description = "MCP server for Yandex Eda (Kazakhstan): find a dish nearby, compare prices, build the cart. Never pays."
 readme = "README.md"
 license = "MIT"

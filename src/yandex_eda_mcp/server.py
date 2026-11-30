@@ -45,6 +45,9 @@ INSTRUCTIONS = """\
   city_export_status. Если выгрузки нет, скажи человеку запустить `yandex-eda-mcp export` в терминале.
   Сам выгрузку не запускай.
 - «Выгодно ли я заказываю?» → order_value (нужны выгрузка и кука).
+- «Я в гостях / закажи на работу / на адрес X» → set_address("улица, дом" или название места) до поиска.
+  Если адрес неоднозначный, покажи варианты и уточни. Напоминай, что при оплате в приложении нужно выбрать
+  этот же адрес. your_delivery_history считается по домашним заказам — для другого адреса не опирайся на неё.
 - Время доставки: если в результате есть your_delivery_history, называй и время Яндекса, и реальное по истории
   («Яндекс пишет 40–50, вам отсюда обычно везут ~58»). «Где мой заказ?» → track_orders.
   Если статистики ещё нет, один раз предложи delivery_stats.
@@ -55,7 +58,8 @@ INSTRUCTIONS = """\
 mcp = MCPServer("yandex-eda", instructions=INSTRUCTIONS)
 
 RO = ToolAnnotations(read_only_hint=True, open_world_hint=True)
-Lat = Annotated[float | None, Field(description="широта адреса; по умолчанию — адрес, выбранный на сайте (из куки)")]
+Lat = Annotated[float | None, Field(description="широта; обычно не нужна — адрес задаётся через set_address, "
+                                                       "по умолчанию адрес с сайта (из куки)")]
 Lon = Annotated[float | None, Field(description="долгота адреса")]
 
 
@@ -222,6 +226,25 @@ def order_value(pages: Annotated[int, Field(ge=1, le=10)] = 3) -> dict:
     """Насколько выгодны мои заказы: по каждому блюду из истории — ₸/100 г против медианы рынка по городу
     в той же группе блюд. Нужны кука и выгрузка города. Медленно: один запрос на заказ."""
     return export.order_value(pages)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
+                                      open_world_hint=True))
+def set_address(query: Annotated[str | None, Field(description="адрес словами («Кабанбай батыра 53», «Хан Шатыр», "
+                                                               "«ЖК Highvill, блок C»), часть сохранённого адреса; "
+                                                               "пусто — вернуть адрес из куки")] = None,
+                pick: Annotated[int | None, Field(description="номер варианта из candidates, если адрес был "
+                                                              "неоднозначным")] = None) -> dict:
+    """Сменить адрес доставки на эту сессию (например, человек в гостях). Дальше все инструменты считают
+    рестораны, доставку и время для этого адреса. Если вариантов несколько, вернёт candidates: уточни у человека
+    и вызови снова с pick. Адрес хранится только в памяти сервера до конца сессии."""
+    return api.set_address(query, pick)
+
+
+@mcp.tool(annotations=RO)
+def current_address() -> dict:
+    """Для какого адреса сейчас ищутся рестораны и считается доставка."""
+    return api.current_address()
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
