@@ -119,11 +119,128 @@ def cookie_app(cookie: str | None = None) -> dict:
     return json.loads(urllib.parse.unquote(parts["eda_web"]))["app"]
 
 
+# Address chosen for this session with set_address (e.g. "I'm visiting friends"); lives only in memory.
+SESSION: dict = {"loc": None}
+
+
 def resolve_location(lat: float | None, lon: float | None) -> tuple[float, float]:
     if lat is not None and lon is not None:
         return float(lat), float(lon)
+    if SESSION["loc"]:
+        return SESSION["loc"]["lat"], SESSION["loc"]["lon"]
     app = cookie_app()
     return float(app["lat"]), float(app["lon"])
+
+
+def _bias_point() -> list | None:
+    """[lon, lat] to bias address search to the right city: session address, else cookie address, else none."""
+    if SESSION["loc"]:
+        return [SESSION["loc"]["lon"], SESSION["loc"]["lat"]]
+    try:
+        app = cookie_app()
+        return [float(app["lon"]), float(app["lat"])]
+    except EdaError:
+        return None
+
+
+def geosuggest(query: str, limit: int = 6) -> list[dict]:
+    """Address/place search the site itself uses (works without cookie): «Кабанбай батыра 53», «Хан Шатыр»."""
+    state: dict = {"current_mode": "eats"}
+    if (b := _bias_point()):
+        state["location"] = b
+    r = HTTP.request("POST", "/eats/v1/persuggest/v1/suggest",
+                     {"action": "user_input", "type": "a", "part": query, "state": state})
+    out = []
+    for x in (r.get("results") or [])[:limit]:
+        pos = x.get("position") or []
+        if len(pos) == 2:
+            out.append({"title": (x.get("title") or {}).get("text"), "subtitle": (x.get("subtitle") or {}).get("text"),
+                        "lat": pos[1], "lon": pos[0], "_log": x.get("log")})
+    return out
+
+
+def _finalize(c: dict) -> dict:
+    """Snap a suggestion to the exact building, like the site does after a click."""
+    if not c.get("_log"):
+        return c
+    try:
+        f = HTTP.request("POST", "/eats/v1/persuggest/v1/finalsuggest",
+                         {"action": "finalize", "type": "a", "prev_log": c["_log"], "position": [c["lon"], c["lat"]],
+                          "state": {"current_mode": "eats"}})
+        k = (f.get("results") or [{}])[0]
+        if k.get("position"):
+            return {**c, "full": k.get("text"), "lat": k["position"][1], "lon": k["position"][0]}
+    except EdaError:
+        pass
+    return c
+
+
+def saved_addresses() -> list[dict]:
+    hdr = {"Cookie": load_cookie(), "Origin": HOST, "Referer": f"{HOST}/ru-kz/"}
+    d = HTTP.request("GET", "/api/v3/user/addresses", headers=hdr, cache=True)
+    out = []
+    for a in d if isinstance(d, list) else []:
+        loc = a.get("location") or {}
+        if loc.get("latitude") is not None:
+            out.append({"title": a.get("title") or a.get("short_text"), "full": a.get("full_text"),
+                        "lat": float(loc["latitude"]), "lon": float(loc["longitude"])})
+    return out
+
+
+def set_address(query: str | None, pick: int | None = None) -> dict:
+    """Session delivery address by free text / place name / saved address. None → back to the cookie address."""
+    if not query:
+        SESSION["loc"] = None
+        try:
+            cookie_app()
+            return {"address": "адрес из куки (выбранный на сайте)", "session_address": None}
+        except EdaError as e:
+            return {"address": None, "note": str(e)}
+    q = query.strip().lower()
+    try:
+        saved = [a for a in saved_addresses() if q in (a["full"] or "").lower() or q in (a["title"] or "").lower()]
+    except EdaError:
+        saved = []
+    if len(saved) == 1 and pick is None:
+        a = saved[0]
+        SESSION["loc"] = {"lat": a["lat"], "lon": a["lon"], "label": a["full"] or a["title"], "source": "saved"}
+        return {"address": SESSION["loc"]["label"], "source": "сохранённый адрес", **_cart_note()}
+    cands = geosuggest(query)
+    if not cands:
+        raise EdaError(f"адрес не найден: {query!r}. Уточните улицу и дом или название места")
+    if pick is None and len(cands) > 1 and not _clear_winner(query, cands):
+        return {"address": None, "ambiguous": True,
+                "candidates": [{"pick": i, "title": c["title"], "subtitle": c["subtitle"]} for i, c in enumerate(cands)],
+                "note": "уточни у человека и вызови set_address(query, pick=N)"}
+    c = _finalize(cands[pick or 0])
+    SESSION["loc"] = {"lat": c["lat"], "lon": c["lon"], "label": c.get("full") or f"{c['title']}, {c['subtitle']}",
+                      "source": "search"}
+    return {"address": SESSION["loc"]["label"], "source": "поиск адреса", **_cart_note()}
+
+
+def _clear_winner(query: str, cands: list[dict]) -> bool:
+    """First suggestion is good enough when its title contains every word/number the user typed."""
+    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 1 or w.isdigit()]
+    title = (cands[0]["title"] or "").lower().replace("ё", "е")
+    for w in words:
+        w = w.replace("ё", "е")
+        if w.isdigit():
+            if not re.search(rf"(?<![\w/]){w}(?![\w/])", title):  # "55" must not silently become "55В" or "55/1"
+                return False
+        elif w not in title:
+            return False
+    return True
+
+
+def _cart_note() -> dict:
+    return {"cart_note": "поиск, меню, доставка и время теперь считаются для этого адреса. Корзина соберётся с "
+                         "ценами и доставкой сюда, но при оплате в приложении выберите/добавьте этот же адрес"}
+
+
+def current_address() -> dict:
+    if SESSION["loc"]:
+        return {"address": SESSION["loc"]["label"], "source": SESSION["loc"]["source"]}
+    return {"address": "адрес из куки (выбранный на сайте)", "source": "cookie"}
 
 
 # ---------------- raw endpoints ----------------
@@ -564,6 +681,8 @@ class Cart:
         self.cookie = load_cookie()
         app = cookie_app(self.cookie)
         self.lat, self.lon, self.device = app["lat"], app["lon"], app["xDeviceId"]
+        if SESSION["loc"]:  # set_address: prices/delivery for the guest address
+            self.lat, self.lon = SESSION["loc"]["lat"], SESSION["loc"]["lon"]
         self.slug = place_slug
         self.q = {"soft_multi": "true", "latitude": self.lat, "longitude": self.lon,
                   "screen": "menu", "shippingType": "delivery", "placeSlug": place_slug}
