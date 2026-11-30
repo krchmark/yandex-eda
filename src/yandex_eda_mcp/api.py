@@ -31,6 +31,7 @@ COOKIE_FILE = Path(os.environ.get("YANDEX_EDA_COOKIE_FILE", Path.home() / ".conf
 DELAY = float(os.environ.get("YANDEX_EDA_DELAY", "1.2"))
 SORTS = ["default", "high_rating", "fast_delivery"]
 CACHE_TTL = 300  # seconds
+CUTOFF_MIN = 30  # Yandex stops accepting orders ~30 min before closing ("Ресторан недоступен")
 
 
 class EdaError(ToolError):
@@ -86,6 +87,9 @@ class Http:
                         if e.code == 404:
                             raise EdaError(f"не найдено (404) на {path}: {msg[:150]}. Проверь slug: place_slug и "
                                            "brand_slug — разные, бери их из find_dish/nearby") from None
+                        if '"code":48' in msg.replace(" ", "") or "недоступен" in msg:
+                            raise EdaError("ресторан сейчас не принимает заказы: обычно так бывает за ~30 мин до "
+                                           "закрытия или на перерыве. Выбери другое место") from None
                         raise EdaError(f"HTTP {e.code} на {path}: {msg}") from None
                 except (urllib.error.URLError, OSError) as e:
                     if attempt == retries - 1:
@@ -581,7 +585,7 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
             continue
         terms = place_terms(p["brand_slug"], lat, lon)
         mins = terms["minutes_until_close"]
-        if terms["open_now"] is False or (mins is not None and mins < 10):
+        if terms["open_now"] is False or (mins is not None and mins < CUTOFF_MIN):
             skipped.append(f"{p['name']}: закрывается {terms['closes_at']}")
             continue
         key = (p["name"] or "").lower()
@@ -786,7 +790,7 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
             break
         # the catalog's "open" flag lags; trust closing time from the place card
         t = place_terms(p["brand_slug"], lat, lon)
-        if t["open_now"] is False or _closes_within(t["closes_at_iso"], now, minutes=25):
+        if t["open_now"] is False or _closes_within(t["closes_at_iso"], now, minutes=CUTOFF_MIN):
             skipped.append(f"{p['name']}: закрывается {t['closes_at'] or '?'}")
             continue
         try:
