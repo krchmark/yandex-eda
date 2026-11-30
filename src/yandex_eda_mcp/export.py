@@ -156,11 +156,11 @@ def best_deals(pattern: str | None, exclude: str | None, group: str | None, styl
                min_rating: float, min_grams: float, max_kcal: float | None, min_protein: float | None,
                sort: str, limit: int, open_near_me: tuple[float, float] | None) -> dict:
     rows = load_items()
-    inc = re.compile(pattern, re.I) if pattern else None
-    exc = re.compile(exclude, re.I) if exclude else None
+    inc = api.rx(pattern)
+    exc = api.rx(exclude, "exclude")
     near = None
     if open_near_me:
-        near = {p["place_slug"]: p for p in api.catalog(*open_near_me, full=False) if p["open"]}
+        near = {p["place_slug"]: p for p in api.catalog_smart(*open_near_me) if p["open"]}
     sel = []
     for r in rows:
         if r["available"] == "False" or not r["price"]:
