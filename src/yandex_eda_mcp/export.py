@@ -100,7 +100,7 @@ def build_items(out: Path):
                                 "price": api.num(it.get("price")), "weight": it.get("weight"),
                                 "grams": api.grams(it.get("weight")),
                                 "price_per_100g": api.per100(it.get("price"), it.get("weight")),
-                                "available": it.get("available") is not False, "group": classify(name),
+                                "available": it.get("available") is not False, "group": classify(name, cat.get("name")),
                                 "dish_like_pct": like, "dish_votes": votes,
                                 "kcal": k.get("kcal"), "protein": k.get("protein"), "fat": k.get("fat"),
                                 "carbs": k.get("carbs"),
@@ -236,7 +236,7 @@ def order_value(pages: int) -> dict:
             unit = it["paid"] / it["quantity"] if it["quantity"] > 1 else it["paid"]
             m = difflib.get_close_matches(it["name"], list(menu), n=1, cutoff=0.75)
             ref = menu[m[0]] if m else None
-            grp = classify(it["name"])
+            grp = classify(it["name"], ref["category"] if ref else None)
             rec = {"date": g.get("date"), "place": place, "name": it["name"], "paid_each": unit}
             if ref and ref["grams"] and ref["grams"] >= 80:
                 rec["price_per_100g"] = round(unit / ref["grams"] * 100)

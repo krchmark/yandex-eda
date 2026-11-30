@@ -407,7 +407,7 @@ def top_up_candidates(place_slug, lat, lon, need: float, limit: int = 6) -> list
     from .rules import ACCESSORY, classify
     out = []
     for cat_name, it in menu_items(place_slug, lat, lon):
-        g = classify(it.get("name", ""))
+        g = classify(it.get("name", ""), cat_name)
         p = num(it.get("price"))
         if g in ACCESSORY and g != "Соусы" and p >= need and it.get("available") is not False:
             out.append({"name": it["name"].strip(), "price": p, "weight": it.get("weight"), "group": g})
@@ -639,12 +639,13 @@ def my_orders(pages: int = 5) -> dict:
 
 _NOT_MAIN_CAT = re.compile(r"закуск|детск|соус|десерт|напит|добав|снэк|снек|к пиву|выпечк|завтрак|бар\b|сет", re.I)
 _SNACK = re.compile(r"фреш|смузи|\bсок\b|коктейл|лимонад|спринг|креп|наггет|стрипс|фри\b|чипс|сет\b|комбо|ассорти|на компанию|бургер-сет|суши-бургер")
+_FRIES = re.compile(r"фри\b|fries|по-деревенски|айдахо|дольк")
 _MEATY_SIDE = re.compile(r"котлет|бефстроган|гуляш|печен|отбивн|шницел|тефтел|курин|куриц|рыб|мяс|говяд|свин|баран")
 
 
-def is_main(name: str) -> bool:
+def is_main(name: str, category: str | None = None) -> bool:
     from .rules import NOT_MAIN, classify
-    g = classify(name)
+    g = classify(name, category)
     if g == "Гарниры/фри" and _MEATY_SIDE.search(name.lower()):
         return True  # "Котлета с пюре"
     return g not in NOT_MAIN
@@ -652,7 +653,7 @@ def is_main(name: str) -> bool:
 
 def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: str | None) -> dict:
     """One main + one side per place from different open places, diverse dish groups, full price each."""
-    from .rules import ACCESSORY, classify, matches_style
+    from .rules import SIDE_FOR, classify, matches_style
     exc = rx(exclude, "exclude")
     places = [p for p in catalog_smart(lat, lon) if p["open"] and p["business"] == "restaurant"
               and p["eta_max"] and p["eta_max"] <= max_eta and _rating_float(p["rating"]) >= 4.5]
@@ -678,7 +679,7 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
             skipped.append(f"{p['name']}: фастфуд по названию места")
             continue
         if style == "no_fastfood":
-            mains_all = [it for _, it in items if is_main(it.get("name", ""))]
+            mains_all = [it for c3, it in items if is_main(it.get("name", ""), c3)]
             ff = sum(is_fastfood(it.get("name", "")) for it in mains_all)
             if mains_all and ff / len(mains_all) > 0.3:
                 skipped.append(f"{p['name']}: фастфуд-место ({ff}/{len(mains_all)} основных блюд)")
@@ -686,11 +687,11 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
         mains = []
         for c, it in items:
             n = it.get("name", "")
-            if not is_main(n) or not matches_style(n, style) or (exc and exc.search(n)):
+            if not is_main(n, c) or not matches_style(n, style) or (exc and exc.search(n)):
                 continue
             if _NOT_MAIN_CAT.search(c or "") or _SNACK.search(n.lower()) or num(it.get("price")) < 1200:
                 continue
-            g = classify(n) or "Другое"
+            g = classify(n, c) or "Другое"
             if used_groups.get(g, 0) >= (1 if count <= 8 else 2):
                 continue
             like, votes = dish_rating(it)
@@ -700,10 +701,16 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
             continue
         mains.sort(key=lambda x: -x[0])
         _, g, c, main = mains[0]
-        sides = [(c2, it) for c2, it in items if classify(it.get("name", "")) in ACCESSORY - {"Соусы"}
-                 and num(it.get("price")) < 3500]
-        sides.sort(key=lambda x: (-(dish_rating(x[1])[1] or 0), num(x[1].get("price"))))
-        side = sides[0] if sides else None
+        side = None
+        for want in SIDE_FOR.get(g, ()):  # soup → bread, hot dish → side/salad, rolls/wok/pizza → nothing
+            cand = [(c2, it) for c2, it in items if classify(it.get("name", ""), c2) == want
+                    and 0 < num(it.get("price")) < 3500
+                    and not (style and style != "any" and _FRIES.search(it.get("name", "").lower()))]
+            if cand:
+                cand.sort(key=lambda x: (-((dish_rating(x[1])[0] or 0) * min(dish_rating(x[1])[1] or 0, 20)),
+                                         num(x[1].get("price"))))
+                side = cand[0]
+                break
         goods = num(main.get("price")) + (num(side[1].get("price")) if side else 0)
         q = quote(p["brand_slug"], p["place_slug"], goods, lat, lon)
         used_groups[g] = used_groups.get(g, 0) + 1
