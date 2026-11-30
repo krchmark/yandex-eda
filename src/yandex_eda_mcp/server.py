@@ -7,7 +7,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import api, export
+from . import api, export, history
 
 INSTRUCTIONS = """\
 Яндекс Еда (eda.yandex.kz, Казахстан) через неофициальный веб-API. Работает только локально: кука лежит на этом компьютере.
@@ -45,6 +45,9 @@ INSTRUCTIONS = """\
   city_export_status. Если выгрузки нет, скажи человеку запустить `yandex-eda-mcp export` в терминале.
   Сам выгрузку не запускай.
 - «Выгодно ли я заказываю?» → order_value (нужны выгрузка и кука).
+- Время доставки: если в результате есть your_delivery_history, называй и время Яндекса, и реальное по истории
+  («Яндекс пишет 40–50, вам отсюда обычно везут ~58»). «Где мой заказ?» → track_orders.
+  Если статистики ещё нет, один раз предложи delivery_stats.
 - Если инструмент говорит, что кука устарела или её нет, объясни человеку: нужно скопировать заголовок Cookie
   с eda.yandex.kz и выполнить в терминале `yandex-eda-mcp cookie` (подробно в README).
 """
@@ -133,6 +136,10 @@ def cart_add(place_slug: str, items: list[CartItem]) -> dict:
     Доставка — на адрес, выбранный на сайте. Возвращает корзину с реальной суммой."""
     c = api.Cart(place_slug)
     c.add([i.model_dump() for i in items])
+    try:
+        history.remember_cart(place_slug, c.lat, c.lon)  # catalog ETA at pick time, for later comparison
+    except Exception:  # noqa: BLE001 — history must never break the cart
+        pass
     return c.view()
 
 
@@ -215,6 +222,22 @@ def order_value(pages: Annotated[int, Field(ge=1, le=10)] = 3) -> dict:
     """Насколько выгодны мои заказы: по каждому блюду из истории — ₸/100 г против медианы рынка по городу
     в той же группе блюд. Нужны кука и выгрузка города. Медленно: один запрос на заказ."""
     return export.order_value(pages)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+def track_orders() -> dict:
+    """Активные заказы: статус, что Яндекс пишет сейчас («Будет в 00:45−00:55»), что обещал при оформлении,
+    сколько прошло минут. Заодно запоминает обещание локально, чтобы потом сравнить с фактом."""
+    return history.track_orders()
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
+def delivery_stats(pages: Annotated[int, Field(ge=1, le=10, description="страниц истории для досчёта")] = 3) -> dict:
+    """Сколько на самом деле везут вам из каждого места (по вашей истории: от оформления до чека) и насколько
+    это расходится с временем, которое показывал каталог. Первый запуск досчитывает старые заказы
+    (1 запрос на заказ), дальше только новые. Эти же данные подставляются в find_dish/nearby/meal_ideas
+    как your_delivery_history."""
+    return history.backfill(pages)
 
 
 def main():
