@@ -452,7 +452,7 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
     pool.sort(key=lambda p: -_rating_float(p["rating"]))
     pool = pool[:max_places if not thorough else max(max_places, 80)]
 
-    results = []
+    results, skipped, seen_names = [], [], set()
     for p in pool:
         try:
             hits = [item_view(cat_name, it) for cat_name, it in menu_items(p["place_slug"], lat, lon)
@@ -463,6 +463,14 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
         if len(hits) < max(1, min_matches):
             continue
         terms = place_terms(p["brand_slug"], lat, lon)
+        mins = terms["minutes_until_close"]
+        if terms["open_now"] is False or (mins is not None and mins < 10):
+            skipped.append(f"{p['name']}: закрывается {terms['closes_at']}")
+            continue
+        key = (p["name"] or "").lower()
+        if key in seen_names:
+            continue  # another branch of the same place — first one is higher rated
+        seen_names.add(key)
         hits.sort(key=lambda h: h["price"])
         n_hits = len(hits)
         if n_hits > 15:
@@ -475,7 +483,7 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
                         "matching_items": n_hits, "items": hits})
     now = datetime.now().astimezone()
     return {"now": now.strftime("%Y-%m-%d %H:%M %Z"), "query": query, "pattern": inc.pattern,
-            "max_eta": max_eta, "places_checked": len(pool), "results": results,
+            "max_eta": max_eta, "places_checked": len(pool), "results": results, "skipped": skipped or None,
             "note": ("weight is as written by the restaurant (shashlik is often raw weight); "
                      "service fee ≈8% (99–849 ₸) is added on top — the exact total is in the cart")}
 
@@ -622,7 +630,7 @@ def my_orders(pages: int = 5) -> dict:
 # ---------------- evening ideas ----------------
 
 _NOT_MAIN_CAT = re.compile(r"закуск|детск|соус|десерт|напит|добав|снэк|снек|к пиву|выпечк|завтрак|бар\b|сет", re.I)
-_SNACK = re.compile(r"спринг|креп|наггет|стрипс|фри\b|чипс|сет\b|комбо|ассорти|на компанию|бургер-сет|суши-бургер")
+_SNACK = re.compile(r"фреш|смузи|\bсок\b|коктейл|лимонад|спринг|креп|наггет|стрипс|фри\b|чипс|сет\b|комбо|ассорти|на компанию|бургер-сет|суши-бургер")
 _MEATY_SIDE = re.compile(r"котлет|бефстроган|гуляш|печен|отбивн|шницел|тефтел|курин|куриц|рыб|мяс|говяд|свин|баран")
 
 
@@ -642,7 +650,7 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
               and p["eta_max"] and p["eta_max"] <= max_eta and _rating_float(p["rating"]) >= 4.5]
     places.sort(key=lambda p: -_rating_float(p["rating"]))
     ideas, used_groups = [], {}
-    from .rules import is_fastfood
+    from .rules import FF_PLACE, is_fastfood
     now = datetime.now().astimezone()
     skipped = []
     for p in places[:max(count * 3, 15)]:
@@ -657,6 +665,9 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
             items = [(c, it) for c, it in menu_items(p["place_slug"], lat, lon)
                      if it.get("available") is not False and num(it.get("price")) > 0]
         except EdaError:
+            continue
+        if style in ("no_fastfood", "stolovaya", "healthy") and FF_PLACE.search(p["name"]):
+            skipped.append(f"{p['name']}: фастфуд по названию места")
             continue
         if style == "no_fastfood":
             mains_all = [it for _, it in items if is_main(it.get("name", ""))]

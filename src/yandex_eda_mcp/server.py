@@ -58,7 +58,10 @@ Lon = Annotated[float | None, Field(description="долгота адреса")]
 
 @mcp.tool(annotations=RO)
 def find_dish(
-    query: Annotated[str, Field(description="что ищем, как в поиске Яндекс Еды: «шашлык», «плов», «том ям»")],
+    query: Annotated[str, Field(description="что ищем, как в поиске Яндекс Еды: «шашлык», «плов», «том ям». "
+                                            "Именно query выбирает места (поиск Яндекса), а pattern только фильтрует "
+                                            "блюда в них. Если ищешь несколько блюд, запускай по одному query на каждое "
+                                            "или используй thorough=true")],
     pattern: Annotated[str | None, Field(description="regex по названиям блюд, например «шашл|люля|кебаб»; "
                                                      "по умолчанию — основа слова из query")] = None,
     exclude: Annotated[str | None, Field(description="regex: выкинуть блюда, например «донер|шаурм|соус»")] = None,

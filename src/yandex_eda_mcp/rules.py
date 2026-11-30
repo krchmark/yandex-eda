@@ -100,9 +100,15 @@ def is_fastfood(name: str) -> bool:
     return g in FASTFOOD or (g is None and bool(FF_WORDS.search(norm(name))))
 
 
+FF_PLACE = re.compile(r"doner|döner|донер|burger|бургер|pizza|пицц|shaurma|shawarma|шаурм|hot ?dog|хот-?дог|"
+                      r"chicken|чикен|kfc|fried|fry|frito|фри\b", re.I)
+
+
 def matches_style(name: str, style: str | None) -> bool:
     if not style or style == "any":
         return True
+    if is_fastfood(name):
+        return False  # "чизбургер с котлетой" is not canteen food, whatever the keyword says
     if style == "no_fastfood":
-        return not is_fastfood(name)
+        return True
     return style_group(name, style) is not None
