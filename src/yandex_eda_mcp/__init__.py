@@ -1,0 +1,1 @@
+"""Yandex Eda MCP server."""
