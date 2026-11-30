@@ -2,8 +2,9 @@
 
   yandex-eda-mcp export [--grid astana | --around] [--no-menus] [--out DIR]
 
-Places: grid points × catalog sorts × quickfilters (the catalog caps at 300 per request) → places.json.
-Menus: one request per restaurant → menus/<slug>.json, then items.csv. Astana: ~1000 restaurants, ~25 min.
+Places: grid points × catalog sorts × quickfilters (one request shows only ~2/3 of places) → places.json.
+Menus: one request per restaurant → menus/<slug>.json, then items.csv. Astana: ~1000 restaurants, ~20 min;
+--around: only places that deliver to your address.
 Resumable: menus younger than 24 h are skipped.
 """
 from __future__ import annotations
@@ -40,6 +41,8 @@ def export(points, out: Path, menus: bool = True):
     places: dict[str, dict] = {}
     for i, (lat, lon) in enumerate(points, 1):
         before = len(places)
+        # full union on purpose: one request shows ~2/3 of places (closed ones are cut), sorts and
+        # quickfilters add the rest (~40 requests per point, measured 357 → 539)
         for p in api.catalog(lat, lon, full=True):
             rec = places.setdefault(p["place_slug"], {k: p[k] for k in ("place_slug", "name", "brand_slug",
                                                                           "business", "rating")})
