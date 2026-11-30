@@ -83,6 +83,9 @@ class Http:
                         if e.code in (401, 403):
                             raise EdaError(f"HTTP {e.code}: кука устарела или нет входа — скопируйте куку заново "
                                            f"({COOKIE_FILE})") from None
+                        if e.code == 404:
+                            raise EdaError(f"не найдено (404) на {path}: {msg[:150]}. Проверь slug: place_slug и "
+                                           "brand_slug — разные, бери их из find_dish/nearby") from None
                         raise EdaError(f"HTTP {e.code} на {path}: {msg}") from None
                 except (urllib.error.URLError, OSError) as e:
                     if attempt == retries - 1:
@@ -157,6 +160,15 @@ def feedbacks_raw(place_slug):
 
 
 # ---------------- parsing ----------------
+
+def rx(pattern: str | None, what: str = "pattern"):
+    """Compile a user/model-supplied regex, case-insensitive; a bad one becomes a readable tool error."""
+    if not pattern:
+        return None
+    try:
+        return re.compile(pattern, re.I)
+    except re.error as e:
+        raise EdaError(f"{what}: неправильная регулярка {pattern!r} ({e}). Пример: «шашл|люля|кебаб»") from None
 
 def num(s) -> float:
     try:
@@ -405,8 +417,8 @@ def top_up_candidates(place_slug, lat, lon, need: float, limit: int = 6) -> list
 def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int,
               lat: float, lon: float, thorough: bool, max_places: int = 25, min_matches: int = 1) -> dict:
     """Search → open restaurants within max_eta → live menu matches → place terms."""
-    inc = re.compile(pattern, re.I) if pattern else re.compile(re.escape(query.strip()[:max(4, len(query.strip()) - 2)]), re.I)
-    exc = re.compile(exclude, re.I) if exclude else None
+    inc = rx(pattern) or re.compile(re.escape(query.strip()[:max(4, len(query.strip()) - 2)]), re.I)
+    exc = rx(exclude, "exclude")
 
     candidates: dict[str, dict] = {}
     # 1) full-text search (fast, ~6 pages)
@@ -427,10 +439,7 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
             break
     # 2) catalog gives ETA/rating and is the source of truth for "open + delivers here"
     #    one request usually suffices; the union of sorts/filters is only needed when the 300 cap is hit
-    cat = {p["place_slug"]: p for p in catalog(lat, lon, full=False)}
-    open_count = sum(p["open"] for p in cat.values())
-    if thorough or (open_count >= 290 and any(s not in cat for s in candidates)):
-        cat = {p["place_slug"]: p for p in catalog(lat, lon, full=True)}
+    cat = {p["place_slug"]: p for p in (catalog(lat, lon, full=True) if thorough else catalog_smart(lat, lon))}
     if thorough:
         for slug, p in cat.items():
             candidates.setdefault(slug, {"place_slug": slug, "name": p["name"], "brand_slug": p["brand_slug"]})
@@ -443,7 +452,7 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
     pool.sort(key=lambda p: -_rating_float(p["rating"]))
     pool = pool[:max_places if not thorough else max(max_places, 80)]
 
-    results = []
+    results, skipped, seen_names = [], [], set()
     for p in pool:
         try:
             hits = [item_view(cat_name, it) for cat_name, it in menu_items(p["place_slug"], lat, lon)
@@ -454,6 +463,14 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
         if len(hits) < max(1, min_matches):
             continue
         terms = place_terms(p["brand_slug"], lat, lon)
+        mins = terms["minutes_until_close"]
+        if terms["open_now"] is False or (mins is not None and mins < 10):
+            skipped.append(f"{p['name']}: закрывается {terms['closes_at']}")
+            continue
+        key = (p["name"] or "").lower()
+        if key in seen_names:
+            continue  # another branch of the same place — first one is higher rated
+        seen_names.add(key)
         hits.sort(key=lambda h: h["price"])
         n_hits = len(hits)
         if n_hits > 15:
@@ -466,13 +483,21 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
                         "matching_items": n_hits, "items": hits})
     now = datetime.now().astimezone()
     return {"now": now.strftime("%Y-%m-%d %H:%M %Z"), "query": query, "pattern": inc.pattern,
-            "max_eta": max_eta, "places_checked": len(pool), "results": results,
+            "max_eta": max_eta, "places_checked": len(pool), "results": results, "skipped": skipped or None,
             "note": ("weight is as written by the restaurant (shashlik is often raw weight); "
                      "service fee ≈8% (99–849 ₸) is added on top — the exact total is in the cart")}
 
 
+def catalog_smart(lat, lon) -> list[dict]:
+    """One catalog request; the union of sorts/quickfilters (~30 requests) only when the 300 cap is hit (daytime)."""
+    places = catalog(lat, lon, full=False)
+    if sum(p["open"] for p in places) >= 290:
+        places = catalog(lat, lon, full=True)
+    return places
+
+
 def nearby(lat, lon, max_eta: int) -> dict:
-    places = catalog(lat, lon, full=True)
+    places = catalog_smart(lat, lon)
     ok = sorted((p for p in places if p["open"] and p["business"] == "restaurant"
                  and p["eta_max"] and p["eta_max"] <= max_eta),
                 key=lambda p: (p["eta_max"], -_rating_float(p["rating"])))
@@ -482,8 +507,8 @@ def nearby(lat, lon, max_eta: int) -> dict:
 
 
 def menu(place_slug, lat, lon, grep=None, category=None) -> dict:
-    g = re.compile(grep, re.I) if grep else None
-    c = re.compile(category, re.I) if category else None
+    g = rx(grep, "grep")
+    c = rx(category, "category")
     items, cats = [], []
     for cat_name, it in menu_items(place_slug, lat, lon):
         if cat_name not in cats:
@@ -500,13 +525,28 @@ def menu(place_slug, lat, lon, grep=None, category=None) -> dict:
     return out
 
 
-def reviews(place_slug, limit=20) -> dict:
+def reviews(place_slug, limit=20, with_text_only=True) -> dict:
+    """Latest reviews (newest first). Reviewer names are not returned."""
     d = feedbacks_raw(place_slug)
-    fbs = d.get("feedbacks") or d.get("payload", {}).get("feedbacks") or []
+    box = d.get("feedbacks") or {}
+    fbs = box.get("feedbacks", []) if isinstance(box, dict) else box
+    ratings = [f["rating"] for f in fbs if isinstance(f.get("rating"), (int, float))]
     out = []
-    for f in fbs[:limit]:
-        out.append({k: f.get(k) for k in ("rating", "comment", "text", "date", "source", "order_items") if f.get(k)})
-    return {"place_slug": place_slug, "count": len(fbs), "reviews": out}
+    for f in fbs:
+        text = ((f.get("comment") or {}).get("eater_comment") or "").strip()
+        if with_text_only and not text:
+            continue
+        out.append({"date": (f.get("created_at") or "")[:10], "rating": f.get("rating"),
+                    "source": {"eats": "Еда", "maps": "Карты"}.get(f.get("source_code"), f.get("source_code")),
+                    "text": text[:500]})
+        if len(out) >= limit:
+            break
+    return {"place_slug": place_slug, "loaded": len(fbs),
+            "avg_rating_of_loaded": round(sum(ratings) / len(ratings), 2) if ratings else None,
+            "share_low_1_3": round(sum(r <= 3 for r in ratings) / len(ratings), 2) if ratings else None,
+            "reviews": out,
+            "note": "отзывы пишут чаще недовольные, поэтому средняя по ним ниже рейтинга места; смотри на свежие "
+                    "жалобы на конкретные блюда, а не на среднее"}
 
 
 # ---------------- cart (needs cookie) ----------------
@@ -590,7 +630,7 @@ def my_orders(pages: int = 5) -> dict:
 # ---------------- evening ideas ----------------
 
 _NOT_MAIN_CAT = re.compile(r"закуск|детск|соус|десерт|напит|добав|снэк|снек|к пиву|выпечк|завтрак|бар\b|сет", re.I)
-_SNACK = re.compile(r"спринг|креп|наггет|стрипс|фри\b|чипс|сет\b|комбо|ассорти|на компанию|бургер-сет|суши-бургер")
+_SNACK = re.compile(r"фреш|смузи|\bсок\b|коктейл|лимонад|спринг|креп|наггет|стрипс|фри\b|чипс|сет\b|комбо|ассорти|на компанию|бургер-сет|суши-бургер")
 _MEATY_SIDE = re.compile(r"котлет|бефстроган|гуляш|печен|отбивн|шницел|тефтел|курин|куриц|рыб|мяс|говяд|свин|баран")
 
 
@@ -605,12 +645,12 @@ def is_main(name: str) -> bool:
 def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: str | None) -> dict:
     """One main + one side per place from different open places, diverse dish groups, full price each."""
     from .rules import ACCESSORY, classify, matches_style
-    exc = re.compile(exclude, re.I) if exclude else None
-    places = [p for p in catalog(lat, lon, full=False) if p["open"] and p["business"] == "restaurant"
+    exc = rx(exclude, "exclude")
+    places = [p for p in catalog_smart(lat, lon) if p["open"] and p["business"] == "restaurant"
               and p["eta_max"] and p["eta_max"] <= max_eta and _rating_float(p["rating"]) >= 4.5]
     places.sort(key=lambda p: -_rating_float(p["rating"]))
     ideas, used_groups = [], {}
-    from .rules import is_fastfood
+    from .rules import FF_PLACE, is_fastfood
     now = datetime.now().astimezone()
     skipped = []
     for p in places[:max(count * 3, 15)]:
@@ -625,6 +665,9 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
             items = [(c, it) for c, it in menu_items(p["place_slug"], lat, lon)
                      if it.get("available") is not False and num(it.get("price")) > 0]
         except EdaError:
+            continue
+        if style in ("no_fastfood", "stolovaya", "healthy") and FF_PLACE.search(p["name"]):
+            skipped.append(f"{p['name']}: фастфуд по названию места")
             continue
         if style == "no_fastfood":
             mains_all = [it for _, it in items if is_main(it.get("name", ""))]

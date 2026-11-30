@@ -58,7 +58,10 @@ Lon = Annotated[float | None, Field(description="долгота адреса")]
 
 @mcp.tool(annotations=RO)
 def find_dish(
-    query: Annotated[str, Field(description="что ищем, как в поиске Яндекс Еды: «шашлык», «плов», «том ям»")],
+    query: Annotated[str, Field(description="что ищем, как в поиске Яндекс Еды: «шашлык», «плов», «том ям». "
+                                            "Именно query выбирает места (поиск Яндекса), а pattern только фильтрует "
+                                            "блюда в них. Если ищешь несколько блюд, запускай по одному query на каждое "
+                                            "или используй thorough=true")],
     pattern: Annotated[str | None, Field(description="regex по названиям блюд, например «шашл|люля|кебаб»; "
                                                      "по умолчанию — основа слова из query")] = None,
     exclude: Annotated[str | None, Field(description="regex: выкинуть блюда, например «донер|шаурм|соус»")] = None,
@@ -79,7 +82,8 @@ def find_dish(
 @mcp.tool(annotations=RO)
 def nearby(max_eta: Annotated[int, Field(description="макс. время доставки, мин")] = 60,
            lat: Lat = None, lon: Lon = None) -> dict:
-    """Рестораны, которые открыты сейчас и везут на адрес не дольше max_eta (рейтинг, ETA, slug). ~30 с."""
+    """Рестораны, которые открыты сейчас и везут на адрес не дольше max_eta (рейтинг, ETA, slug).
+    Обычно 1–2 с; днём, когда открыто больше 300 мест, до ~40 с."""
     la, lo = api.resolve_location(lat, lon)
     return api.nearby(la, lo, max_eta)
 
@@ -104,8 +108,9 @@ def place_terms(brand_slug: str, lat: Lat = None, lon: Lon = None) -> dict:
 
 
 @mcp.tool(annotations=RO)
-def reviews(place_slug: str, limit: int = 20) -> dict:
-    """Текстовые отзывы о месте (из Еды и Яндекс Карт)."""
+def reviews(place_slug: str, limit: Annotated[int, Field(ge=1, le=50)] = 15) -> dict:
+    """Свежие текстовые отзывы о месте (из Еды и Яндекс Карт) и средняя оценка по последним ~150 отзывам.
+    Полезно, когда рейтинг места высокий, а свежие отзывы плохие: качество недавно просело."""
     return api.reviews(place_slug, limit)
 
 
