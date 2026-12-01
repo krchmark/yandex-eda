@@ -43,3 +43,26 @@
 - Суши: считай «суши-местом» ресторан, у которого в меню 10 и больше роллов, а не по доле роллов в меню. Цены сравнивай за кусочек: базовая цена часто за 4 шт.
 - Яндекс Лавка тоже есть в каталоге (business ≠ restaurant), но меню по этому эндпоинту отдаёт 404.
 - Не проверено: зависят ли пороги и сборы от загрузки (surge), рекомендации гарниров `/api/v2/upsell`, лимиты запросов (при 1 запросе в 1,2 с проблем не было), работа на eda.yandex.ru.
+
+## Salawat (salawat.kz)
+
+Отдельный сервис, не Яндекс: одна кухня в Астане. Сайт — React SPA поверх REST API `https://api.salawat.kz/api/v1`
+(найдено в бандле сайта, декабрь 2026).
+
+Без входа:
+- `GET /organizations` → точки (сейчас одна): часы работы, шаг слотов.
+- `GET /organizations/{id}/slots` → `readyAvailable` (можно ли «как можно скорее» сегодня) и дни со слотами.
+- `GET /menus?organizationId&orderDeliveryType=DELIVERY_BY_COURIER&availabilityDate=ГГГГ-ММ-ДД` → меню **на дату**:
+  наличие (`stopped`) от даты сильно зависит. Сеты двух видов: с `set.items` (цена = сумма позиций в наличии,
+  недоступные выпадают молча) и с фиксированной ценой, где состав — обязательные бесплатные опции.
+- `GET /menus/products?externalIds=…` — так сайт проверяет наличие товаров из корзины.
+- `POST /orders/calculate/products` → сумма блюд.
+
+С входом (`Authorization: Bearer <кука salawat_at_prod>`, JWT ~1 год):
+- `GET/POST/DELETE /addresses`, `GET /addresses/suggests?query=` (редактирования адреса нет).
+- `POST /orders/calculate/delivery {organizationId, addressId}` → цена, расстояние, время в пути.
+- `POST /orders` → заказ + `paymentLink` (Kaspi); `GET /orders/{id}/payment/status` → `CREATED → IN_PROGRESS →
+  PAYED | FAILED`, `expireDate` (~4 мин). До оплаты заказ `NOT_PAYED`, в кассу кухни не уходит и в `GET /orders`
+  не возвращается.
+
+Корзины на сервере нет: она в `localStorage['salawat_cart_v1']` браузера. Минимальный заказ 5000 ₸ зашит в JS сайта.

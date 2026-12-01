@@ -256,24 +256,25 @@ def order_value(pages: int) -> dict:
 
 # ---------------- CLI ----------------
 
-def cookie_cmd(args):
+def _read_input(args) -> str:
+    """Secret text from --file, stdin or the clipboard (never echoed)."""
     import subprocess
     if args.file:
-        raw = Path(args.file).read_text()
-    elif not sys.stdin.isatty():
-        raw = sys.stdin.read()
-    else:
-        raw = None
-        for cmd in (["pbpaste"], ["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"],
-                    ["xsel", "--clipboard", "--output"],
-                    ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]):
-            try:
-                raw = subprocess.run(cmd, capture_output=True, text=True, check=True, encoding="utf-8").stdout
-                break
-            except (OSError, subprocess.CalledProcessError):
-                continue
-        if raw is None:
-            raise SystemExit("буфер обмена недоступен: передайте куку через stdin или --file") from None
+        return Path(args.file).read_text()
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    for cmd in (["pbpaste"], ["wl-paste", "--no-newline"], ["xclip", "-selection", "clipboard", "-o"],
+                ["xsel", "--clipboard", "--output"],
+                ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, check=True, encoding="utf-8").stdout
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    raise SystemExit("буфер обмена недоступен: передайте куку через stdin или --file") from None
+
+
+def cookie_cmd(args):
+    raw = _read_input(args)
     raw = raw.strip()
     if raw.lower().startswith("cookie:"):
         raw = raw[7:].strip()
@@ -310,6 +311,9 @@ def cli(argv: list[str]):
     c = sub.add_parser("cookie", help="сохранить куку из буфера обмена (или stdin / --file)")
     c.add_argument("--file")
     sub.add_parser("check", help="проверить, что кука работает")
+    sc = sub.add_parser("salawat-cookie", help="salawat.kz: сохранить куку входа из буфера обмена (или stdin / --file)")
+    sc.add_argument("--file")
+    sub.add_parser("salawat-check", help="salawat.kz: проверить вход")
     a = ap.parse_args(argv)
     if a.cmd == "export":
         if a.around:
@@ -323,3 +327,9 @@ def cli(argv: list[str]):
         cookie_cmd(a)
     elif a.cmd == "check":
         check_cmd(a)
+    elif a.cmd == "salawat-cookie":
+        from . import salawat
+        salawat.cookie_cmd(_read_input(a))
+    elif a.cmd == "salawat-check":
+        from . import salawat
+        salawat.check_cmd()

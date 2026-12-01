@@ -7,7 +7,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import api, export, history
+from . import api, export, history, salawat
 
 INSTRUCTIONS = """\
 Яндекс Еда (eda.yandex.kz, Казахстан) через неофициальный веб-API. Работает только локально: кука лежит на этом компьютере.
@@ -54,6 +54,36 @@ INSTRUCTIONS = """\
   Если статистики ещё нет, один раз предложи delivery_stats.
 - Если инструмент говорит, что кука устарела или её нет, объясни человеку: нужно скопировать заголовок Cookie
   с eda.yandex.kz и выполнить в терминале `yandex-eda-mcp cookie` (подробно в README).
+
+Salawat (salawat.kz) — отдельный сервис, не Яндекс: одна кухня в Астане, домашняя казахская и узбекская еда
+(манты, плов, куырдак, баурсаки, салаты) и сеты на компанию. Инструменты salawat_*.
+- Здесь обычно имеет смысл брать сеты: это основной продукт. Начинай с salawat_sets (можно persons=N), но
+  ВСЕГДА проверяй выгодность против ручной сборки тех же позиций: set_minus_manual < 0 — сет выгоднее,
+  > 0 — дороже. Выгодность разная: семейные сеты с фиксированной ценой обычно дешевле позиций по отдельности,
+  а праздничные часто не дешевле, а то и дороже (позиции в них по цене меню или выше).
+- Цена праздничного сета = сумма позиций, которые есть в наличии. Чего нет, выпадает молча, и цена падает
+  (missing_now). Называй человеку и полную цену, и то, чего в сете не будет. Если без главного блюда (плова)
+  сет теряет смысл, предложи собрать набор вручную или другой день.
+- Меню и наличие зависят от даты доставки. Сегодня можно заказать, только если can_deliver_today; иначе
+  меню показано на ближайший день доставки (menu_for_date). Минимальный заказ 5000 ₸.
+- salawat_quote считает точную сумму блюд (как сайт) и доставку до сохранённого в аккаунте адреса (нужен
+  вход). Доставка зависит от адреса, а не от суммы. Уточни у человека, что адрес тот, и назови итог.
+- Корзина Salawat хранится только в браузере. salawat_cart выдаёт сниппет, который человек вставляет в консоль
+  на salawat.kz (или его выполняет Claude in Chrome). Оформляет и оплачивает заказ человек.
+- salawat_order (если человек включил заказы): первый вызов без confirm_total даёт только предпросмотр.
+  ПЕРЕЧИСЛИ человеку списком весь состав из breakdown: каждую позицию с количеством и ценой, у сетов —
+  что внутри (contents) и чего сейчас нет (not_included_now); затем доставку, итог, адрес и время — и спроси.
+  Инструмент перед созданием сам сверяет состав с предпросмотром; если он изменился, покажи новый список. Заказ создаётся вторым вызовом с confirm_total, и только
+  после явного «да» человека на ЭТОТ заказ. Не создавай заказ сам по общей просьбе и не повторяй при ошибке:
+  сначала salawat_orders / salawat_payment_status.
+- Ссылка на оплату (Kaspi) живёт ~4 минуты (pay_until). Сразу после создания заказа ОПУБЛИКУЙ её туда, где
+  человек увидит её с телефона: если у тебя есть инструмент уведомлений или мессенджера (push-уведомление,
+  Telegram и т. п.), отправь через него сообщение «Salawat: оплатить <сумма> ₸ до <время> — <ссылка>»;
+  и в любом случае первой строкой ответа. Не жди, пока человек спросит. Неоплаченный заказ сам истекает,
+  на кухню не уходит и в истории на сайте не виден; если человек не успел, предложи создать заказ заново
+  (снова через предпросмотр и «да»). После оплаты проверь salawat_payment_status (PAYED).
+- Нет входа или токен истёк → человеку нужно войти на salawat.kz, скопировать заголовок Cookie и выполнить
+  `yandex-eda-mcp salawat-cookie`. Не читай и не выводи файл ~/.config/salawat/cookie.
 """
 
 mcp = MCPServer("yandex-eda", instructions=INSTRUCTIONS)
@@ -262,6 +292,80 @@ def delivery_stats(pages: Annotated[int, Field(ge=1, le=10, description="стр�
     (1 запрос на заказ), дальше только новые. Эти же данные подставляются в find_dish/nearby/meal_ideas
     как your_delivery_history."""
     return history.backfill(pages)
+
+
+Date = Annotated[str | None, Field(description="дата доставки ГГГГ-ММ-ДД; по умолчанию сегодня, если ещё можно, "
+                                                "иначе ближайший день доставки")]
+
+
+@mcp.tool(annotations=RO)
+def salawat_sets(date: Date = None,
+                 persons: Annotated[int | None, Field(description="на сколько человек; пусто — все сеты")] = None) -> dict:
+    """Salawat: сеты на дату с проверкой выгодности. По каждому: цена сейчас, полная цена, чего сейчас нет,
+    состав, цена на человека и сравнение с теми же позициями по меню (set_minus_manual < 0 — сет выгоднее).
+    Плюс срок доставки: можно ли сегодня, ближайшие дни и слоты."""
+    return salawat.sets(date, persons)
+
+
+@mcp.tool(annotations=RO)
+def salawat_menu(grep: Annotated[str | None, Field(description="regex по названию, «мант|плов»")] = None,
+                 category: Annotated[str | None, Field(description="regex по категории, «Салаты|Напитки»")] = None,
+                 date: Date = None,
+                 include_stopped: Annotated[bool, Field(description="показать и то, чего нет в наличии")] = False) -> dict:
+    """Salawat: меню на дату доставки — цены, вес, ₸/100 г, описания, опции; часы работы, слоты, можно ли сегодня."""
+    return salawat.menu(grep, category, date, include_stopped)
+
+
+class SalawatItem(BaseModel):
+    name: str = Field(description="точное название из salawat_menu / salawat_sets")
+    quantity: int = Field(1, ge=1, le=50)
+    options: list[str] = Field(default_factory=list, description="названия опций; пусто — как предлагает сайт")
+
+
+@mcp.tool(annotations=RO)
+def salawat_quote(items: list[SalawatItem], date: Date = None,
+                  budget: Annotated[float | None, Field(description="предел суммы с доставкой, ₸")] = None,
+                  address: Annotated[int, Field(ge=1, description="номер сохранённого адреса в аккаунте")] = 1) -> dict:
+    """Salawat: точная сумма блюд (считает сам сайт), доставка до сохранённого адреса (нужен вход), итог,
+    минимальный заказ и проверка выгодности сетов в заказе. Заказ не создаётся."""
+    return salawat.quote([i.model_dump() for i in items], date, budget, address)
+
+
+@mcp.tool(annotations=RO)
+def salawat_cart(items: list[SalawatItem], date: Date = None,
+                 replace: Annotated[bool, Field(description="заменить корзину, а не добавить")] = False,
+                 clear: Annotated[bool, Field(description="только очистить корзину (items можно пустым)")] = False) -> dict:
+    """Salawat: корзина сайта живёт только в браузере, поэтому инструмент проверяет сумму и возвращает
+    JS-сниппет. Человек вставляет его в консоль на salawat.kz (или его выполняет Claude in Chrome), и блюда
+    появляются в корзине сайта. Оформляет и оплачивает человек."""
+    return salawat.cart_snippet([i.model_dump() for i in items], date, replace, clear)
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+                                      open_world_hint=True))
+def salawat_order(items: list[SalawatItem],
+                  at: Annotated[str | None, Field(description="время доставки «ЧЧ:ММ» из слотов; «asap» — как можно "
+                                                              "скорее, если сегодня это доступно")],
+                  date: Date = None,
+                  address: Annotated[int, Field(ge=1, description="номер сохранённого адреса")] = 1,
+                  comment: str = "",
+                  confirm_total: Annotated[float | None, Field(description="итог из предпросмотра; передавай ТОЛЬКО "
+                                                                          "после явного «да» человека")] = None) -> dict:
+    """Salawat: оформить заказ (если человек включил SALAWAT_ALLOW_ORDERS=1). Без confirm_total — только
+    предпросмотр. С confirm_total — создаёт заказ и возвращает ссылку на оплату; оплачивает человек сам."""
+    return salawat.order([i.model_dump() for i in items], date, at, address, comment, confirm_total)
+
+
+@mcp.tool(annotations=RO)
+def salawat_payment_status(order_id: str) -> dict:
+    """Salawat: оплачен ли заказ (CREATED / IN_PROGRESS / PAYED / FAILED)."""
+    return salawat.payment_status(order_id)
+
+
+@mcp.tool(annotations=RO)
+def salawat_orders(limit: Annotated[int, Field(ge=1, le=20)] = 5) -> dict:
+    """Salawat: история заказов (дата, сумма, доставка, состав). Нужен вход. Один запрос на заказ."""
+    return salawat.orders(limit)
 
 
 def main():
