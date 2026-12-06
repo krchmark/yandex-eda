@@ -745,19 +745,23 @@ def _fit(out: dict) -> dict:
     return out
 
 
-def home_places(lat, lon, max_eta: int = 60, at: str | None = None, max_places: int = 30,
+def home_places(lat, lon, max_eta: int = 90, at: str | None = None, max_places: int = 30,
                 exclude_places: str | None = None, min_rating: float = 4.3) -> dict:
     """Places with home-style («как дома») food: rank by how many canteen dish groups they cover
     (борщ, котлеты, голубцы, пюре…), with soup/main price ranges and a typical soup+main lunch price.
-    Reads up to max_places menus (~1.2 s each), so keep it modest."""
+    Reads up to max_places menus (~1.2 s each), so keep it modest.
+    Places the catalog shows as «Закрыто» are kept when their posted hours say open: the flag is often stale
+    or temporary (Блинtime, Dec 2026), so they are flagged instead of dropped."""
     from .rules import FF_PLACE, HOME_MAINS, HOME_SOUPS, ORIENTAL, norm, style_group
     excp = rx(exclude_places, "exclude_places")
     when = parse_at(at)
     pool = [p for p in catalog_smart(lat, lon) if p["business"] == "restaurant"
-            and (p["open"] or when) and _rating_float(p["rating"]) >= min_rating
-            and (not p["eta_max"] or p["eta_max"] <= max_eta) and (p["open"] or not p["eta_max"])
+            and _rating_float(p["rating"]) >= min_rating
+            and (not p["eta_max"] or p["eta_max"] <= max_eta)
             and not FF_PLACE.search(p["name"]) and not (excp and excp.search(p["name"]))]
-    pool.sort(key=lambda p: -_rating_float(p["rating"]))
+    # menus are read for the first max_places only: names that promise home food go first, then open places,
+    # then rating (Блинtime is 4.8 and was ~54th by rating alone)
+    pool.sort(key=lambda p: (not HOME_NAME.search(p["name"]), not p["open"], -_rating_float(p["rating"])))
     rows, skipped, seen = [], [], set()
     for p in pool[:max_places]:
         if p["name"].lower() in seen:
@@ -799,20 +803,32 @@ def home_places(lat, lon, max_eta: int = 60, at: str | None = None, max_places: 
                      "_score": len(groups) + 2 * min(len(soups), 3) + min(len(mains), 5)
                                - 6 * (oriental / max(len(items), 1))})
     rows.sort(key=lambda r: (-r["_score"], -_rating_float(r["rating"])))
-    top = rows[:12]
-    for r in top:  # place card: rating count, hours, delivery — only for what we show
+    top = []
+    now = datetime.now().astimezone()
+    for r in rows:  # place card: rating count, hours, delivery, ETA — only for what we show
+        if len(top) >= 12:
+            break
         t = place_terms(r["brand_slug"], lat, lon)
+        if t["eta_max"] and t["eta_max"] > max_eta:
+            continue
         r.update({"rating_count": t["rating_count"], "hours": _hours_label(t["hours"]),
                   "delivery": _delivery_short(t["delivery_thresholds"]),
-                  "eta": r["eta"] or t["eta_min"]})
+                  "eta": r["eta"] if r["open_now"] else t["eta_min"]})
         if when:
             r["open_at_time"] = open_at(t["hours"], when)
+            if r["open_at_time"] is False:
+                continue
+        elif not r["open_now"]:
+            if open_at(t["hours"], now) is False:
+                continue  # really closed now
+            r["yandex_shows_closed"] = (f"по часам работает ({r['hours'] or '?'}), но Яндекс сейчас показывает "
+                                        "«Закрыто» — бывает временно; проверь позже или закажи на время")
         elif t["minutes_until_close"] is not None and t["minutes_until_close"] < CUTOFF_MIN:
             skipped.append(f"{r['place']}: закрывается {t['closes_at']}")
             r["closing_soon"] = True
         del r["_score"]
-    if when:
-        top = [r for r in top if r.get("open_at_time") is not False]
+        top.append(r)
+    top.sort(key=lambda r: bool(r.get("yandex_shows_closed")))  # orderable now first, keep score order inside
     out = {"now": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
            "at": when.strftime("%Y-%m-%d %H:%M") if when else None,
            "places_checked": min(len(pool), max_places), "results": [{k: v for k, v in r.items() if v is not None}
@@ -823,6 +839,10 @@ def home_places(lat, lon, max_eta: int = 60, at: str | None = None, max_places: 
                     "oriental_share — доля плова/мантов/лагмана; рейтинг по десяткам оценок ненадёжен. "
                     "delivery — по карточке места, в корзине пороги бывают другими")}
     return _fit({k: v for k, v in out.items() if v is not None})
+
+
+HOME_NAME = re.compile(r"блин|столов|кухн|домашн|кастрюл|пельмен|вареник|tagam|тагам|еда город|буфет|обед|"
+                       r"щи\b|борщ|сырник|mama|мама|бабушк|ферма|ferma", re.I)
 
 
 def _price_range(xs: list) -> str | None:
