@@ -48,6 +48,7 @@ INSTRUCTIONS = """\
   места по числу «столовских» групп блюд, даёт цены супов и вторых и типичный обед (суп + второе).
   Смотри oriental_share (доля плова/мантов): если человек не хочет восточную кухню, не предлагай такие места
   или исключи их через exclude_places. Можно at="завтра 13:00" для обеда на завтра.
+  yandex_shows_closed — по часам место работает, но Яндекс сейчас пишет «Закрыто»: предлагай с этой оговоркой.
 - Рейтинг: в find_dish, home_places, meal_ideas и quote есть rating_count; в nearby — только с with_counts=N.
   Рейтинг 4.8 по 15 оценкам называй с оговоркой.
 - Фото блюда: menu отдаёт photo (ссылка 600×450) — можно показать человеку или вставить в HTML.
@@ -149,7 +150,8 @@ def find_dish(
 
 @mcp.tool(annotations=RO)
 def home_places(
-    max_eta: Annotated[int, Field(description="макс. время доставки, мин")] = 60,
+    max_eta: Annotated[int, Field(description="макс. время доставки, мин; домашние места часто дальше, "
+                                              "поэтому по умолчанию 90")] = 90,
     at: Annotated[str | None, Field(description="на когда: «13:00», «завтра 13:00»; по умолчанию — сейчас")] = None,
     exclude_places: Annotated[str | None, Field(description="regex по названию места, например «тандыр|плов»")] = None,
     min_rating: float = 4.3,
