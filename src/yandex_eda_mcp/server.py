@@ -7,7 +7,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import api, export, history, salawat
+from . import api, edagoroda, export, history, salawat
 
 INSTRUCTIONS = """\
 Яндекс Еда (eda.yandex.kz, Казахстан) через неофициальный веб-API. Работает только локально: кука лежит на этом компьютере.
@@ -24,6 +24,9 @@ INSTRUCTIONS = """\
    поэтому такие места не предлагай.
 2. find_dish(query="шашлык", pattern="шашл|люля|кебаб|корейк", exclude="донер|шаурм"). Подбирай синонимы в pattern.
    Если результатов мало, повтори с thorough=true: это медленнее, зато просматривает весь каталог.
+   По каждому месту приходят до max_items самых дешёвых блюд (по умолчанию 6) и matching_items — сколько всего.
+   Остальные — menu(place_slug, grep=...). «На завтра к 13:00» → at="завтра 13:00": тогда ищет и среди закрытых
+   сейчас мест по их часам работы (hours) и показывает unavailable_now — долю блюд в стоп-листе.
 3. Покажи 3–5 вариантов таблицей: место, блюдо, вес, цена, ₸/100 г, рейтинг (число оценок), сколько везут,
    до скольки открыто, доставка. Смотри на описание: вес шашлыка часто указан сырым, цена роллов бывает за 4 шт.
    Рейтинг по десяткам оценок ненадёжен. Дай одну рекомендацию с причиной и спроси, что брать.
@@ -32,11 +35,22 @@ INSTRUCTIONS = """\
    Перед корзиной можно вызвать quote: он покажет полную сумму и подскажет, если выгодно добавить что-то
    до порога доставки или доплаты за маленький заказ.
 5. cart_add(place_slug, items=[{name, quantity, options}]) — имя блюда должно совпадать точно.
-   Ответ cart_add содержит реальную сумму: товары, доставку и сервисный сбор (~8%, 99–849 ₸). Назови её
-   и напомни, что оплатить нужно самому и до закрытия.
+   Ответ cart_add содержит реальную сумму с разбивкой: блюда, пакет (входит в «товары»), доставку, сервисный
+   сбор (8%, 99–849 ₸) и доплату за маленький заказ (в приложении обе прячутся в «Работа сервиса»).
+   Назови итог; если есть hints («добавьте ещё N ₸ — доставка/доплата исчезнет»), скажи о них.
+   Напомни, что оплатить нужно самому и до закрытия.
+   Пороги доставки в find_dish/place_terms/quote — по карточке места; корзина иногда считает иначе
+   (карточка «бесплатно от 1000», корзина — от 7500). Если сумма важна, сверяйся с корзиной.
 
 Другие сценарии:
 - «Что поесть сегодня?» → meal_ideas (style: stolovaya / healthy / no_fastfood), а «как обычно» → my_orders.
+- «Где поесть по-домашнему / как в столовой: борщ, уха, котлеты, голубцы, пюре» → home_places: ранжирует
+  места по числу «столовских» групп блюд, даёт цены супов и вторых и типичный обед (суп + второе).
+  Смотри oriental_share (доля плова/мантов): если человек не хочет восточную кухню, не предлагай такие места
+  или исключи их через exclude_places. Можно at="завтра 13:00" для обеда на завтра.
+- Рейтинг: в find_dish, home_places, meal_ideas и quote есть rating_count; в nearby — только с with_counts=N.
+  Рейтинг 4.8 по 15 оценкам называй с оговоркой.
+- Фото блюда: menu отдаёт photo (ссылка 600×450) — можно показать человеку или вставить в HTML.
 - «Где хороший выбор X рядом» (места, которые специализируются на блюде: суши, хинкали, манты, пиццерии…) →
   find_dish с min_matches=8–10 и thorough=true. Пример для суши: pattern="ролл|маки|филадельф|калифорн|нигири",
   exclude="спринг|креп|блин".
@@ -84,6 +98,17 @@ Salawat (salawat.kz) — отдельный сервис, не Яндекс: о�
   (снова через предпросмотр и «да»). После оплаты проверь salawat_payment_status (PAYED).
 - Нет входа или токен истёк → человеку нужно войти на salawat.kz, скопировать заголовок Cookie и выполнить
   `yandex-eda-mcp salawat-cookie`. Не читай и не выводи файл ~/.config/salawat/cookie.
+
+Еда Города (edagoroda.kz) — сеть кафе домашней кухни в Астане со своим сайтом, не Яндекс. Инструменты edagoroda_*.
+- Меню то же, что у них в Яндексе, и цены те же (10% за посуду и упаковку уже внутри). Доставка с сайта: обычные
+  блюда 990 ₸ (~1 ч), обеды 1290 ₸, самовывоз 0 ₸ (~25 мин). Сайт принимает заказы 10–22.
+- Главное отличие — обеды только на сайте: «Мамин обед» (салат, суп, горячее, компот) 2990 ₸ и «Восточный обед»
+  3090 ₸, по будням 12–16. Состав на день — edagoroda_menu(lunch=true) (поле text).
+- Сравнивая с Яндексом: там доставка дешевле (99–299 ₸), но +8% сбора и пакет. Сайт выгоднее при самовывозе,
+  на обедах и на крупных заказах; маленький заказ обычно дешевле через Яндекс. Посчитай обе суммы.
+- Заказ на сайте не отправляется из MCP. edagoroda_cart даёт сниппет для консоли: блюда появляются в корзине
+  сайта, а доставку, адрес, отправку (нужен вход в аккаунт сайта) и оплату счёта Kaspi делает человек.
+  Кнопку «Заказать» не нажимай сам, даже через Claude in Chrome.
 """
 
 mcp = MCPServer("yandex-eda", instructions=INSTRUCTIONS)
@@ -108,22 +133,45 @@ def find_dish(
                                                 "поиском (медленнее, 1–2 мин)")] = False,
     min_matches: Annotated[int, Field(description="оставить места, где подходящих блюд не меньше N; "
                                                    "для «суши-ресторанов» ставь 10 и thorough=true")] = 1,
+    at: Annotated[str | None, Field(description="на когда: «13:00», «завтра 13:00», «2026-12-08 13:00». "
+                                                "Тогда смотрит и закрытые сейчас места по их часам работы")] = None,
+    max_items: Annotated[int, Field(ge=1, le=20, description="сколько самых дешёвых подходящих блюд "
+                                                             "показать по каждому месту")] = 6,
     lat: Lat = None, lon: Lon = None,
 ) -> dict:
-    """Найти блюдо в ресторанах, которые ОТКРЫТЫ сейчас и везут на адрес не дольше max_eta.
-    По живым меню возвращает цену, вес, ₸/100 г и обязательные опции, а по каждому месту — рейтинг,
-    время доставки, время закрытия и пороги доставки. Обычно 15–40 с."""
+    """Найти блюдо в ресторанах, которые открыты сейчас (или в момент at) и везут на адрес не дольше max_eta.
+    По живым меню возвращает цену, вес, ₸/100 г и обязательные опции, а по каждому месту — рейтинг с числом оценок,
+    время доставки, время закрытия и доставку по карточке. Ответ компактный (до ~50 тыс. символов). Обычно 15–40 с."""
     la, lo = api.resolve_location(lat, lon)
-    return api.find_dish(query, pattern, exclude, max_eta, la, lo, thorough, min_matches=min_matches)
+    return api.find_dish(query, pattern, exclude, max_eta, la, lo, thorough, min_matches=min_matches,
+                         at=at, max_items=max_items)
+
+
+@mcp.tool(annotations=RO)
+def home_places(
+    max_eta: Annotated[int, Field(description="макс. время доставки, мин")] = 60,
+    at: Annotated[str | None, Field(description="на когда: «13:00», «завтра 13:00»; по умолчанию — сейчас")] = None,
+    exclude_places: Annotated[str | None, Field(description="regex по названию места, например «тандыр|плов»")] = None,
+    min_rating: float = 4.3,
+    max_places: Annotated[int, Field(ge=5, le=60, description="сколько меню просмотреть (по ~1 с на меню)")] = 30,
+    lat: Lat = None, lon: Lon = None,
+) -> dict:
+    """Места с домашней едой «как в столовой» (борщ, уха, солянка, котлеты, голубцы, пюре, гречка, пельмени…):
+    рейтинг по числу таких групп в меню, цены супов и вторых, типичный обед суп + второе, примеры,
+    доля восточной кухни, часы работы и доставка. ~30–60 с."""
+    la, lo = api.resolve_location(lat, lon)
+    return api.home_places(la, lo, max_eta, at, max_places, exclude_places, min_rating)
 
 
 @mcp.tool(annotations=RO)
 def nearby(max_eta: Annotated[int, Field(description="макс. время доставки, мин")] = 60,
+           with_counts: Annotated[int, Field(ge=0, le=30, description="для первых N мест узнать число оценок "
+                                                                     "(по запросу на место)")] = 0,
            lat: Lat = None, lon: Lon = None) -> dict:
     """Рестораны, которые открыты сейчас и везут на адрес не дольше max_eta (рейтинг, ETA, slug).
     Обычно 1–2 с; днём, когда открыто больше 300 мест, до ~40 с."""
     la, lo = api.resolve_location(lat, lon)
-    return api.nearby(la, lo, max_eta)
+    return api.nearby(la, lo, max_eta, with_counts)
 
 
 @mcp.tool(annotations=RO)
@@ -131,7 +179,7 @@ def menu(place_slug: str,
          grep: Annotated[str | None, Field(description="regex по названию блюда")] = None,
          category: Annotated[str | None, Field(description="regex по категории, например «Салаты|Гарниры|Соусы»")] = None,
          lat: Lat = None, lon: Lon = None) -> dict:
-    """Живое меню места: описания (что входит в блюдо), цены, вес, ₸/100 г, группы опций.
+    """Живое меню места: описания (что входит в блюдо), цены, вес, ₸/100 г, группы опций, фото (photo).
     Без grep и category возвращает список категорий (и все блюда, если меню маленькое)."""
     la, lo = api.resolve_location(lat, lon)
     return api.menu(place_slug, la, lo, grep, category)
@@ -161,7 +209,8 @@ class CartItem(BaseModel):
 
 @mcp.tool(annotations=RO)
 def cart_view(place_slug: str) -> dict:
-    """Корзина этого места: позиции, товары, доставка, сервисный сбор, итог."""
+    """Корзина этого места: позиции, блюда, пакет, доставка, сервисный сбор, доплата за маленький заказ, итог
+    и подсказки, сколько добавить до бесплатной доставки или до отмены доплаты."""
     return api.Cart(place_slug).view()
 
 
@@ -220,6 +269,41 @@ def meal_ideas(count: Annotated[int, Field(ge=1, le=12)] = 8,
     Для «как обычно» сначала посмотри my_orders."""
     la, lo = api.resolve_location(lat, lon)
     return api.meal_ideas(la, lo, max_eta, count, None if style == "any" else style, exclude)
+
+
+class EdaGorodaItem(BaseModel):
+    name: str = Field(description="точное название из edagoroda_menu")
+    quantity: int = Field(1, ge=1, le=20)
+    options: list[str] = Field(default_factory=list,
+                               description="значения вариантов, например «20 шт.» или «Лагман», «Манты»")
+
+
+EGDelivery = Annotated[str | None, Field(description="pickup (самовывоз) | delivery (обычные блюда, 990 ₸) | "
+                                                     "lunch (обед, 1290 ₸); по умолчанию — по составу заказа")]
+
+
+@mcp.tool(annotations=RO)
+def edagoroda_menu(grep: Annotated[str | None, Field(description="regex по названию блюда, «борщ|уха»")] = None,
+                   category: Annotated[str | None, Field(description="regex по категории, «Супы|Вторые»")] = None,
+                   lunch: Annotated[bool, Field(description="обеды (только на сайте, будни 12–16)")] = False) -> dict:
+    """Еда Города (edagoroda.kz, кафе домашней кухни, не Яндекс): меню сайта с ценами, составом, вариантами и фото.
+    Без grep/category — список категорий; lunch=true — обеды с составом по дням."""
+    return edagoroda.menu(grep, category, lunch)
+
+
+@mcp.tool(annotations=RO)
+def edagoroda_quote(items: list[EdaGorodaItem], delivery: EGDelivery = None) -> dict:
+    """Еда Города: сумма заказа с сайта — блюда + доставка (самовывоз 0, обычная 990, обед 1290 ₸) и предупреждения
+    (обеды только по будням 12–16, сайт принимает заказы 10–22)."""
+    return edagoroda.quote([i.model_dump() for i in items], delivery)
+
+
+@mcp.tool(annotations=RO)
+def edagoroda_cart(items: list[EdaGorodaItem], delivery: EGDelivery = None,
+                   clear: Annotated[bool, Field(description="только очистить корзину сайта")] = False) -> dict:
+    """Еда Города: корзина сайта живёт в браузере, поэтому инструмент считает сумму и возвращает JS-сниппет для
+    консоли на edagoroda.kz — после него блюда в корзине сайта. Оформляет (нужен вход) и оплачивает человек."""
+    return edagoroda.cart_snippet([i.model_dump() for i in items], delivery, clear)
 
 
 @mcp.tool(annotations=RO)
