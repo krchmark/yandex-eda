@@ -417,7 +417,12 @@ def pieces_variants(it: dict) -> list[dict] | None:
     return out or None
 
 
-def item_view(cat: str, it: dict, full: bool = False) -> dict:
+def photo_url(it: dict, size: str = "600x450") -> str | None:
+    uri = (it.get("picture") or {}).get("uri")
+    return f"{HOST}{uri.replace('{w}x{h}', size)}" if uri else None
+
+
+def item_view(cat: str, it: dict, full: bool = False, desc_len: int = 200) -> dict:
     d = {"name": it.get("name", "").strip(), "price": num(it.get("price")), "weight": it.get("weight"),
          "price_per_100g": per100(it.get("price"), it.get("weight")), "category": cat}
     like, votes = dish_rating(it)
@@ -429,8 +434,10 @@ def item_view(cat: str, it: dict, full: bool = False) -> dict:
     if full and kbju(it):
         d["per_100g_nutrients"] = kbju(it)
     desc = (it.get("description") or "").strip()
-    if desc:
-        d["description"] = desc if full else desc[:200]
+    if desc and (full or desc_len):
+        d["description"] = desc if full else (desc[:desc_len] + ("…" if len(desc) > desc_len else ""))
+    if full and (ph := photo_url(it)):
+        d["photo"] = ph
     groups = []
     for g in it.get("optionsGroups") or []:
         groups.append({"group": g.get("name"), "required": bool(g.get("required")),
@@ -481,11 +488,72 @@ def place_terms(brand_slug, lat, lon) -> dict:
             "open_now": loc.get("availableNow"),
             "closes_at": _closes_label(closes), "closes_at_iso": closes,
             "minutes_until_close": _minutes_until(closes),
+            "hours": opening_hours(pl.get("footerDescription")),
             "eta_min": f"{eta.get('min')}–{eta.get('max')}" if eta else None,
+            "eta_max": eta.get("max") if eta else None,
+            "distance_km": round(loc["distance"], 1) if isinstance(loc.get("distance"), (int, float)) else None,
             "delivery_thresholds": thresholds,
+            "delivery_note": DELIVERY_NOTE if thresholds else None,
             "small_order_fee": pl.get("small_order_fee") or None,
             "service_fee": (pl.get("service_fee") or {}).get("description"),
             "minimal_order": pl.get("minimalOrderPrice")}
+
+
+DELIVERY_NOTE = ("пороги доставки — по карточке места; в корзине они бывают другими (карточка «бесплатно от 1000 ₸», "
+                 "корзина — от 7500 ₸), плюс может быть пакет 100–200 ₸. Точная сумма — в корзине")
+
+
+def opening_hours(footer: str | None) -> dict | None:
+    """'Режим работы: с 00:00 до 00:30; с 12:00 до 24:00' (place card footer) →
+    {"intervals": [["00:00", "00:30"], ["12:00", "24:00"]]}."""
+    f = footer or ""
+    m = re.search(r"[Рр]ежим работы:?(.*)", f)
+    if not m:
+        return None
+    text = re.split(r"<br|\n", m.group(1))[0]
+    if re.search(r"круглосуточно", text, re.I):
+        return {"24h": True}
+    iv = [[x.replace(".", ":").zfill(5), y.replace(".", ":").zfill(5)]
+          for x, y in re.findall(r"(\d{1,2}[:.]\d{2})\s*(?:до|-|–)\s*(\d{1,2}[:.]\d{2})", text)]
+    return {"intervals": iv} if iv else None
+
+
+def parse_at(at: str | None) -> datetime | None:
+    """'13:00' (today, or tomorrow if already past), 'завтра 13:00', '2026-12-08 13:00' → aware datetime."""
+    if not at:
+        return None
+    now = datetime.now().astimezone()
+    s = at.strip().lower()
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo else dt.replace(tzinfo=now.tzinfo)
+    except ValueError:
+        pass
+    m = re.search(r"(\d{1,2})[:.](\d{2})", s)
+    if not m:
+        raise EdaError(f"at: не понял время {at!r}. Примеры: «13:00», «завтра 13:00», «2026-12-08 13:00»")
+    dt = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+    if "завтра" in s or "tomorrow" in s:
+        from datetime import timedelta
+        dt += timedelta(days=1)
+    elif dt <= now:
+        from datetime import timedelta
+        dt += timedelta(days=1)
+    return dt
+
+
+def open_at(hours: dict | None, at: datetime) -> bool | None:
+    """True/False by the place's posted hours (handles past-midnight), None when hours are unknown."""
+    if not hours:
+        return None
+    if hours.get("24h"):
+        return True
+    t = at.strftime("%H:%M")
+    for a, b in hours.get("intervals", []):
+        b = "24:00" if b == "00:00" else b
+        if (a <= t < b) if a <= b else (t >= a or t < b):  # e.g. 10:00–02:00
+            return True
+    return False
 
 
 # ---------------- high level ----------------
@@ -520,7 +588,9 @@ def quote(brand_slug: str, place_slug: str, goods: float, lat, lon) -> dict:
             "total_est": round(total), "closes_at": t["closes_at"],
             "minutes_until_close": t["minutes_until_close"], "open_now": t["open_now"],
             "top_up_hints": [h for h in hints if h["add_at_least"] < h["saves"] * 3] or None,
-            "note": None if t["delivery_thresholds"] else "пороги доставки пусты (бывает ночью) — точно покажет корзина"}
+            "rating_count": t["rating_count"],
+            "note": (DELIVERY_NOTE if t["delivery_thresholds"]
+                     else "пороги доставки пусты (бывает ночью) — точно покажет корзина")}
 
 
 def top_up_candidates(place_slug, lat, lon, need: float, limit: int = 6) -> list[dict]:
@@ -536,10 +606,12 @@ def top_up_candidates(place_slug, lat, lon, need: float, limit: int = 6) -> list
 
 
 def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int,
-              lat: float, lon: float, thorough: bool, max_places: int = 25, min_matches: int = 1) -> dict:
-    """Search → open restaurants within max_eta → live menu matches → place terms."""
+              lat: float, lon: float, thorough: bool, max_places: int = 25, min_matches: int = 1,
+              at: str | None = None, max_items: int = 6) -> dict:
+    """Search → restaurants within max_eta (open now, or open at `at`) → live menu matches → place terms."""
     inc = rx(pattern) or re.compile(re.escape(query.strip()[:max(4, len(query.strip()) - 2)]), re.I)
     exc = rx(exclude, "exclude")
+    when = parse_at(at)
 
     candidates: dict[str, dict] = {}
     # 1) full-text search (fast, ~6 pages)
@@ -551,14 +623,14 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
             if b.get("type") != "places":
                 continue
             for p in b.get("payload", []):
-                if p.get("business") != "restaurant" or not p.get("available"):
+                if p.get("business") != "restaurant" or (not p.get("available") and not when):
                     continue
                 candidates.setdefault(p["slug"], {"place_slug": p["slug"], "name": p.get("title"),
                                                   "brand_slug": (p.get("brand") or {}).get("slug")})
         ctx = (r.get("pagination") or {}).get("context")
         if not ctx:
             break
-    # 2) catalog gives ETA/rating and is the source of truth for "open + delivers here"
+    # 2) catalog gives ETA/rating and is the source of truth for "delivers here"
     #    one request usually suffices; the union of sorts/filters is only needed when the 300 cap is hit
     cat = {p["place_slug"]: p for p in (catalog(lat, lon, full=True) if thorough else catalog_smart(lat, lon))}
     if thorough:
@@ -567,47 +639,197 @@ def find_dish(query: str, pattern: str | None, exclude: str | None, max_eta: int
     pool = []
     for slug, c in candidates.items():
         p = cat.get(slug)
-        if not p or not p["open"] or p["business"] != "restaurant" or not p["eta_max"] or p["eta_max"] > max_eta:
+        if not p or p["business"] != "restaurant":
             continue
-        pool.append({**c, "rating": p["rating"], "eta": p["eta"]})
+        if not when and (not p["open"] or not p["eta_max"] or p["eta_max"] > max_eta):
+            continue
+        if when and p["eta_max"] and p["eta_max"] > max_eta:
+            continue  # closed places have no catalog ETA — checked by the place card below
+        pool.append({**c, "rating": p["rating"], "eta": p["eta"] if p["open"] else None})
     pool.sort(key=lambda p: -_rating_float(p["rating"]))
     pool = pool[:max_places if not thorough else max(max_places, 80)]
 
     results, skipped, seen_names = [], [], set()
     for p in pool:
         try:
-            hits = [item_view(cat_name, it) for cat_name, it in menu_items(p["place_slug"], lat, lon)
-                    if inc.search(it.get("name", "")) and not (exc and exc.search(it.get("name", "")))
-                    and it.get("available") is not False]
+            matched = [(cat_name, it) for cat_name, it in menu_items(p["place_slug"], lat, lon)
+                       if inc.search(it.get("name", "")) and not (exc and exc.search(it.get("name", "")))]
         except EdaError:
             continue
+        unavailable = sum(it.get("available") is False for _, it in matched)
+        # a closed place marks most of its menu unavailable; for a future time keep them and report the share
+        hits = [item_view(c, it, desc_len=80) for c, it in matched if when or it.get("available") is not False]
         if len(hits) < max(1, min_matches):
             continue
         terms = place_terms(p["brand_slug"], lat, lon)
-        mins = terms["minutes_until_close"]
-        if terms["open_now"] is False or (mins is not None and mins < CUTOFF_MIN):
-            skipped.append(f"{p['name']}: закрывается {terms['closes_at']}")
-            continue
+        if when:
+            ok = open_at(terms["hours"], when)
+            if ok is False:
+                skipped.append(f"{p['name']}: в {when:%H:%M} закрыто (часы {_hours_label(terms['hours'])})")
+                continue
+            if terms["eta_max"] and terms["eta_max"] > max_eta:
+                continue
+        else:
+            mins = terms["minutes_until_close"]
+            if terms["open_now"] is False or (mins is not None and mins < CUTOFF_MIN):
+                skipped.append(f"{p['name']}: закрывается {terms['closes_at']}")
+                continue
         key = (p["name"] or "").lower()
         if key in seen_names:
             continue  # another branch of the same place — first one is higher rated
         seen_names.add(key)
         hits.sort(key=lambda h: h["price"])
-        n_hits = len(hits)
-        if n_hits > 15:
-            hits = hits[:15]
-        results.append({"place": p["name"], "place_slug": p["place_slug"], "brand_slug": p["brand_slug"],
-                        "rating": terms["rating"] or p["rating"], "rating_count": terms["rating_count"],
-                        "eta": p["eta"], "closes_at": terms["closes_at"],
-                        "minutes_until_close": terms["minutes_until_close"],
-                        "delivery_thresholds": terms["delivery_thresholds"],
-                        "matching_items": n_hits, "your_delivery_history": _hist_hint(p["name"], p.get("eta")),
-                        "items": hits})
+        row = {"place": p["name"], "place_slug": p["place_slug"], "brand_slug": p["brand_slug"],
+               "rating": terms["rating"] or p["rating"], "rating_count": terms["rating_count"],
+               "eta": p["eta"] or terms["eta_min"], "closes_at": terms["closes_at"],
+               "minutes_until_close": terms["minutes_until_close"],
+               "delivery": _delivery_short(terms["delivery_thresholds"]),
+               "matching_items": len(hits), "items": hits[:max_items],
+               "your_delivery_history": _hist_hint(p["name"], p.get("eta") or terms["eta_max"])}
+        if when:
+            row["hours"] = _hours_label(terms["hours"])
+            row["open_at_time"] = open_at(terms["hours"], when)
+            if matched and unavailable:
+                row["unavailable_now"] = f"{unavailable}/{len(matched)}"
+        if len(hits) > max_items:
+            row["more"] = f"ещё {len(hits) - max_items} — menu(place_slug, grep=...)"
+        results.append({k: v for k, v in row.items() if v is not None})
     now = datetime.now().astimezone()
-    return {"now": now.strftime("%Y-%m-%d %H:%M %Z"), "query": query, "pattern": inc.pattern,
-            "max_eta": max_eta, "places_checked": len(pool), "results": results, "skipped": skipped or None,
-            "note": ("weight is as written by the restaurant (shashlik is often raw weight); "
-                     "service fee ≈8% (99–849 ₸) is added on top — the exact total is in the cart")}
+    out = {"now": now.strftime("%Y-%m-%d %H:%M %Z"), "query": query, "pattern": inc.pattern,
+           "max_eta": max_eta, "places_checked": len(pool), "results": results, "skipped": skipped or None,
+           "note": ("weight is as written by the restaurant (shashlik is often raw weight); "
+                    "service fee ≈8% (99–849 ₸) is added on top — the exact total is in the cart. "
+                    "delivery — по карточке места, в корзине пороги бывают другими")}
+    if when:
+        out["at"] = when.strftime("%Y-%m-%d %H:%M")
+        out["at_note"] = ("часы — из карточки места; unavailable_now — сколько найденных блюд сейчас в стоп-листе "
+                          "(у закрытого места это норма, но много недоступного днём — плохой знак)")
+    return _fit(out)
+
+
+def _hours_label(h: dict | None) -> str | None:
+    if not h:
+        return None
+    return "круглосуточно" if h.get("24h") else ", ".join(f"{a}–{b}" for a, b in h.get("intervals", []))
+
+
+def _delivery_short(ths: list[dict]) -> str | None:
+    """[{order_from 0, cost 799}, {order_from 7500, cost 99}] → '799 ₸; от 7500 — 99 ₸'."""
+    if not ths:
+        return None
+    parts = []
+    for i, t in enumerate(sorted(ths, key=lambda t: t["order_from"])):
+        cost = f"{t['delivery_cost']:g} ₸"
+        parts.append(cost if i == 0 and not t["order_from"] else f"от {t['order_from']:g} — {cost}")
+    return "; ".join(parts)
+
+
+MAX_OUT = 50_000  # chars; MCP clients choke on ~100k tool results
+
+
+def _fit(out: dict) -> dict:
+    """Shrink a find_dish/home_places result until it fits MAX_OUT: fewer items, no descriptions, fewer places."""
+    def size():
+        return len(json.dumps(out, ensure_ascii=False))
+    rows = out.get("results") or []
+    if size() <= MAX_OUT:
+        return out
+    for r in rows:
+        r["items"] = r.get("items", [])[:3]
+        for it in r["items"]:
+            it.pop("description", None)
+            it.pop("option_groups", None)
+    while size() > MAX_OUT and len(rows) > 5:
+        rows.pop()
+        out["truncated"] = f"ответ урезан до {len(rows)} мест — сузь pattern или max_eta"
+    return out
+
+
+def home_places(lat, lon, max_eta: int = 60, at: str | None = None, max_places: int = 30,
+                exclude_places: str | None = None, min_rating: float = 4.3) -> dict:
+    """Places with home-style («как дома») food: rank by how many canteen dish groups they cover
+    (борщ, котлеты, голубцы, пюре…), with soup/main price ranges and a typical soup+main lunch price.
+    Reads up to max_places menus (~1.2 s each), so keep it modest."""
+    from .rules import FF_PLACE, HOME_MAINS, HOME_SOUPS, ORIENTAL, norm, style_group
+    excp = rx(exclude_places, "exclude_places")
+    when = parse_at(at)
+    pool = [p for p in catalog_smart(lat, lon) if p["business"] == "restaurant"
+            and (p["open"] or when) and _rating_float(p["rating"]) >= min_rating
+            and (not p["eta_max"] or p["eta_max"] <= max_eta) and (p["open"] or not p["eta_max"])
+            and not FF_PLACE.search(p["name"]) and not (excp and excp.search(p["name"]))]
+    pool.sort(key=lambda p: -_rating_float(p["rating"]))
+    rows, skipped, seen = [], [], set()
+    for p in pool[:max_places]:
+        if p["name"].lower() in seen:
+            continue
+        try:
+            items = list(menu_items(p["place_slug"], lat, lon))
+        except EdaError:
+            continue
+        groups: dict[str, list] = {}
+        mains_total = oriental = unavailable = 0
+        for c, it in items:
+            n, price = it.get("name", ""), num(it.get("price"))
+            if price <= 0:
+                continue
+            if it.get("available") is False:
+                unavailable += 1
+            if ORIENTAL.search(norm(n)):
+                oriental += 1
+            if is_main(n, c):
+                mains_total += 1
+            g = style_group(n, "stolovaya")
+            if g:
+                groups.setdefault(g, []).append((price, n.strip(), it.get("available") is not False))
+        if len(groups) < 3:
+            continue
+        soups = sorted(x for g in HOME_SOUPS & groups.keys() for x in groups[g])
+        mains = sorted(x for g in HOME_MAINS & groups.keys() for x in groups[g])
+        if not soups and not mains:
+            continue
+        seen.add(p["name"].lower())
+        rows.append({"place": p["name"], "place_slug": p["place_slug"], "brand_slug": p["brand_slug"],
+                     "rating": p["rating"], "eta": p["eta"], "open_now": p["open"],
+                     "home_groups": len(groups), "groups": sorted(groups),
+                     "soups": _price_range(soups), "mains": _price_range(mains),
+                     "lunch_soup_main": (soups[0][0] + mains[0][0]) if soups and mains else None,
+                     "examples": [f"{n} — {pr:g} ₸" for pr, n, _ in (soups[:2] + mains[:3])],
+                     "oriental_share": f"{oriental}/{len(items)}",
+                     "unavailable_share": f"{unavailable}/{len(items)}" if unavailable else None,
+                     "_score": len(groups) + 2 * min(len(soups), 3) + min(len(mains), 5)
+                               - 6 * (oriental / max(len(items), 1))})
+    rows.sort(key=lambda r: (-r["_score"], -_rating_float(r["rating"])))
+    top = rows[:12]
+    for r in top:  # place card: rating count, hours, delivery — only for what we show
+        t = place_terms(r["brand_slug"], lat, lon)
+        r.update({"rating_count": t["rating_count"], "hours": _hours_label(t["hours"]),
+                  "delivery": _delivery_short(t["delivery_thresholds"]),
+                  "eta": r["eta"] or t["eta_min"]})
+        if when:
+            r["open_at_time"] = open_at(t["hours"], when)
+        elif t["minutes_until_close"] is not None and t["minutes_until_close"] < CUTOFF_MIN:
+            skipped.append(f"{r['place']}: закрывается {t['closes_at']}")
+            r["closing_soon"] = True
+        del r["_score"]
+    if when:
+        top = [r for r in top if r.get("open_at_time") is not False]
+    out = {"now": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z"),
+           "at": when.strftime("%Y-%m-%d %H:%M") if when else None,
+           "places_checked": min(len(pool), max_places), "results": [{k: v for k, v in r.items() if v is not None}
+                                                                    for r in top],
+           "skipped": skipped or None,
+           "note": ("home_groups — сколько «столовских» групп блюд в меню (борщ, уха, котлеты, голубцы, пюре…); "
+                    "lunch_soup_main — самый дешёвый суп + самое дешёвое второе, без гарнира, сбора и доставки; "
+                    "oriental_share — доля плова/мантов/лагмана; рейтинг по десяткам оценок ненадёжен. "
+                    "delivery — по карточке места, в корзине пороги бывают другими")}
+    return _fit({k: v for k, v in out.items() if v is not None})
+
+
+def _price_range(xs: list) -> str | None:
+    if not xs:
+        return None
+    lo, hi = xs[0][0], xs[-1][0]
+    return f"{lo:g} ₸" if lo == hi else f"{lo:g}–{hi:g} ₸ ({len(xs)})"
 
 
 def _hist_hint(name, eta):
@@ -623,7 +845,7 @@ def catalog_smart(lat, lon) -> list[dict]:
     return places
 
 
-def nearby(lat, lon, max_eta: int) -> dict:
+def nearby(lat, lon, max_eta: int, with_counts: int = 0) -> dict:
     places = catalog_smart(lat, lon)
     ok = sorted((p for p in places if p["open"] and p["business"] == "restaurant"
                  and p["eta_max"] and p["eta_max"] <= max_eta),
@@ -632,7 +854,15 @@ def nearby(lat, lon, max_eta: int) -> dict:
             "in_catalog": len(places), "open": sum(p["open"] for p in places),
             "restaurants": [{**{k: p[k] for k in ("name", "rating", "eta", "place_slug", "brand_slug")},
                              **({"your_delivery_history": h} if (h := _hist_hint(p["name"], p["eta_max"])) else {})}
-                            for p in ok]}
+                            for p in ok]} | _with_counts(ok, with_counts, lat, lon)
+
+
+def _with_counts(ok: list[dict], n: int, lat, lon) -> dict:
+    """Rating counts for the first n places (one place-card request each; the catalog has only the rating)."""
+    if n <= 0:
+        return {}
+    return {"rating_counts": {p["name"]: place_terms(p["brand_slug"], lat, lon)["rating_count"]
+                              for p in ok[:n] if p.get("brand_slug")}}
 
 
 def menu(place_slug, lat, lon, grep=None, category=None) -> dict:
@@ -696,17 +926,7 @@ class Cart:
             "Cookie": self.cookie, "X-Device-Id": self.device, "Origin": HOST, "Referer": f"{HOST}/ru-kz/"})
 
     def view(self) -> dict:
-        c = self._req("GET", "/api/v1/cart")
-        items = [{"name": i["name"], "options": [o["name"] for g in i.get("item_options", [])
-                                                 for o in g.get("group_options", [])],
-                  "quantity": i["quantity"], "price": num(i.get("decimal_price"))} for i in c.get("items", [])]
-        if not items:
-            return {"place_slug": self.slug, "items": [], "total": 0}
-        return {"place_slug": self.slug, "place": (c.get("place") or {}).get("name"), "items": items,
-                "subtotal": num(c.get("decimal_subtotal")), "delivery": num(c.get("decimal_delivery_fee")),
-                "service_fee": num((c.get("expenses_holding") or {}).get("holding_amount")),
-                "total": num(c.get("decimal_total")),
-                "note": "Корзина видна в приложении и на сайте. Оформление и оплату делает пользователь сам."}
+        return cart_summary(self.slug, self._req("GET", "/api/v1/cart"))
 
     def clear(self):
         for it in self._req("GET", "/api/v1/cart").get("items", []):
@@ -737,6 +957,72 @@ class Cart:
             payload.append(entry)
         self._req("POST", "/api/v1/cart/add_bulk",
                   {"items": payload, "place_slug": self.slug, "place_business": "restaurant"})
+
+
+def _deeplink_params(url: str | None) -> dict:
+    try:
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url or "").query))
+    except ValueError:
+        return {}
+
+
+def cart_summary(slug: str, c: dict) -> dict:
+    """Cart → what the person will pay, line by line.
+
+    Yandex folds several things together, so we split them back (checked on a real cart, Dec 2026):
+    - `subtotal` = dishes + packaging («Пакет», from additional_payments/charges);
+    - `expenses_holding.holding_amount` («Работа сервиса») = service fee (8 % of subtotal, 99–849 ₸)
+      + small-order fee when the order is under the place's threshold;
+    - delivery tiers in the cart can differ from the place card (card: «бесплатно от 1000 ₸»,
+      cart: free from 7500 ₸) — the cart is the truth.
+    """
+    items = [{"name": i["name"], "options": [o["name"] for g in i.get("item_options", [])
+                                             for o in g.get("group_options", [])],
+              "quantity": i["quantity"], "price": num(i.get("decimal_price")),
+              "line_total": num(i.get("subtotal")) or num(i.get("decimal_price")) * i["quantity"]}
+             for i in c.get("items", [])]
+    if not items:
+        return {"place_slug": slug, "items": [], "total": 0}
+    dishes = sum(i["line_total"] for i in items)
+    subtotal = num(c.get("decimal_subtotal"))
+    extras = []
+    for p in c.get("additional_payments") or []:
+        title = ((p.get("title") or {}).get("text") or "").strip()
+        amount = num(((p.get("amount") or {}).get("amount") or "").replace("$SIGN$$CURRENCY$", ""))
+        if title and amount:
+            extras.append({"name": title, "amount": amount})
+    packaging = sum(e["amount"] for e in extras) or max(subtotal - dishes, 0)
+    delivery = num(c.get("decimal_delivery_fee"))
+    holding = num((c.get("expenses_holding") or {}).get("holding_amount"))
+    service = min(max(round(subtotal * 0.08), 99), 849) if subtotal else 0
+    small = max(holding - service, 0) if holding > service + 1 else 0
+    if not small:
+        service = holding
+    dl = _deeplink_params(c.get("place_to_cart_transition_deeplink"))
+    req = c.get("requirements") or {}
+    out: dict = {
+        "place_slug": slug, "place": (c.get("place") or {}).get("name"), "items": items,
+        "dishes": dishes,
+        "packaging": packaging or 0,
+        "packaging_detail": extras or None,
+        "delivery": delivery,
+        "service_fee": service,
+        "small_order_fee": small,
+        "total": num(c.get("decimal_total")),
+        "to_free_delivery": num(req.get("decimal_sum_to_free_delivery")) or None,
+    }
+    if small and dl.get("param_cart_remainder"):
+        out["to_skip_small_order_fee"] = num(dl["param_cart_remainder"])
+    hints = []
+    if out.get("to_skip_small_order_fee") and out["to_skip_small_order_fee"] < small * 2:
+        hints.append(f"добавьте ещё на {out['to_skip_small_order_fee']:.0f} ₸ — уйдёт доплата за маленький заказ "
+                     f"{small:.0f} ₸")
+    if out["to_free_delivery"] and delivery and out["to_free_delivery"] < delivery * 3:
+        hints.append(f"ещё {out['to_free_delivery']:.0f} ₸ до бесплатной доставки")
+    out["hints"] = hints or None
+    out["note"] = ("«Работа сервиса» в приложении = сервисный сбор + доплата за маленький заказ; пакет входит в "
+                   "сумму товаров. Корзина видна в приложении и на сайте. Оформление и оплату делает пользователь сам.")
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def my_orders(pages: int = 5) -> dict:
@@ -837,7 +1123,8 @@ def meal_ideas(lat, lon, max_eta: int, count: int, style: str | None, exclude: s
         goods = num(main.get("price")) + (num(side[1].get("price")) if side else 0)
         q = quote(p["brand_slug"], p["place_slug"], goods, lat, lon)
         used_groups[g] = used_groups.get(g, 0) + 1
-        ideas.append({"place": p["name"], "place_slug": p["place_slug"], "rating": p["rating"], "eta": p["eta"],
+        ideas.append({"place": p["name"], "place_slug": p["place_slug"], "rating": p["rating"],
+                      "rating_count": t["rating_count"], "eta": p["eta"],
                       "your_delivery_history": _hist_hint(p["name"], p["eta_max"]),
                       "main": item_view(c, main), "group": g,
                       "side": item_view(side[0], side[1]) if side else None, "price": q})
